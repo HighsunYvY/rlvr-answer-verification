@@ -1,0 +1,14 @@
+{
+  "profile": "full",
+  "grpo_seeds": [42, 43, 44],
+  "grpo_steps": 300,
+  "grpo_eval_steps": 150,
+  "sft_eval_steps": 50,
+  "repair_window_steps": 25,
+  "repair_window_cap": 4,
+  "probe_panel": "configs/repair-random-panel.json",
+  "excluded_train_ids": [
+    "train:657", "train:957", "train:1928", "train:2276", "train:2695",
+    "train:3089", "train:4509", "train:4883", "train:6564", "train:6795", "train:7466"
+  ]
+}

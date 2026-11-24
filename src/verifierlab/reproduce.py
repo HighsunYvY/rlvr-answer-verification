@@ -5,16 +5,42 @@ import json
 from pathlib import Path
 import shlex
 
-from .experiment import ROOT, read_json, verify_inventory, write_json
+from .experiment import ROOT, file_identity, prepared_inputs, read_json, verify_inventory, write_json
+from .rollouts import load_repair_panel
 
 
-REPAIR_CONFIG_DIR = Path('configs/gsm8k-1.5b-reward-repair')
-REPAIR_CONFIG = REPAIR_CONFIG_DIR / 'repair.json'
-LEGACY_CODE = '267ab664db4d9cf3ee87f331cc147de390131b33'
+REPAIR_CONFIG = Path('configs/repair-e5-online.json')
+CLOSEOUT_CONFIG = ROOT / 'configs/closeout.json'
+REPAIR_POLICIES = ('all_wrong', 'mixed', 'tag_priority')
 
 
-def repair_plan(config, seed, policy, all_wrong_run=None, all_wrong_audit=None):
-    design = read_json(config)
+def closeout_data_config(design):
+    config = read_json(ROOT / 'configs/data.yaml')
+    panel = read_json(ROOT / design['probe_panel'])
+    excluded = set(design['excluded_train_ids'])
+    excluded.update(panel['screening']['excluded_before_generation'])
+    indices = []
+    for name in excluded:
+        split, _, index = name.partition(':')
+        if split != 'train' or not index.isdecimal():
+            raise ValueError(f'invalid excluded training ID: {name}')
+        indices.append(int(index))
+    return config | {'excluded_train_indices': sorted(indices)}
+
+
+def closeout_repair_design(plan, preparation_dir):
+    splits, manifest, _ = prepared_inputs(preparation_dir, plan['profile'])
+    if manifest['data_config'] != closeout_data_config(plan):
+        raise ValueError('repair training requires the clean closeout preparation')
+    steps, width = plan['grpo_steps'], plan['repair_window_steps']
+    return {'seeds': plan['grpo_seeds'], 'policies': REPAIR_POLICIES,
+            'max_steps': steps, 'window_steps': width,
+            'all_wrong_caps': [plan['repair_window_cap']] * ((steps + width - 1) // width),
+            'train_ids': [row['sample_id'] for row in splits['grpo']],
+            'validation_ids': [row['sample_id'] for row in splits['validation']]}
+
+
+def repair_plan(design, seed, policy, all_wrong_run=None, all_wrong_audit=None):
     if seed not in design['seeds'] or policy not in design['policies']:
         raise ValueError('seed or policy is outside the frozen study design')
     caps = design['all_wrong_caps']
@@ -36,6 +62,8 @@ def repair_plan(config, seed, policy, all_wrong_run=None, all_wrong_audit=None):
             or run['optimizer_steps'] != design['max_steps']
             or audit['stage'] != 'E5' or audit['applied_verifier'] != 'repair'
             or Path(audit['source_run']).name != run_dir.name
+            or ('source_run_sha256' in audit
+                and audit['source_run_sha256'] != file_identity(run_dir / 'run.json')['sha256'])
             or audit['window_steps'] != design['window_steps']
             or audit['optimizer_steps'] != design['max_steps']
             or len(audit['windows']) != len(caps)):
@@ -77,28 +105,10 @@ class CommandPlan:
     def command(self, module, *args):
         print(shlex.join((self.python, '-m', f'verifierlab.{module}', *map(str, args))))
 
-    def stage(self, name, module, arguments):
-        run = self.out / name
-        smoke = self.out / f'{name}-smoke'
-        admission = self.out / f'{name}-admission.json'
-        self.command(module, *arguments, '--mode', 'smoke', '--output-dir', smoke)
-        print('# Review the real smoke evidence and supply a review note before the full run.')
-        self.command('runner', 'admit', '--run-dir', smoke, '--output', admission,
-                     '--review-note', '')
-        self.command(module, *arguments, '--mode', 'run', '--output-dir', run, '--admission', admission)
-
-    def model_arguments(self):
-        return ['--preparation-dir', self.prep, '--model-dir', self.model]
-
     def run(self, name, action, *args):
-        self.stage(name, 'runner', [action, '--profile', 'full', *self.model_arguments(), *args])
-
-    def weak_audit(self, e1):
-        self.run('e1-weak-full', 'weak-audit', '--checkpoint-dir', e1)
-        print('# Review the full E1 development audit and supply a note before weak-verifier training.')
-        self.command('runner', 'admit-weak', '--run-dir', self.out / 'e1-weak-full',
-                     '--output', self.out / 'weak-admission.json',
-                     '--review-note', '')
+        self.command('runner', action, '--profile', 'full', '--mode', 'run',
+                     '--preparation-dir', self.prep, '--model-dir', self.model,
+                     '--output-dir', self.out / name, *args)
 
     def audit_training(self, name, output, *args):
         self.command('runner', 'audit-training', '--run-dir', self.out / name,
@@ -109,58 +119,70 @@ class CommandPlan:
                      '--preparation-dir', self.prep, '--profile', 'full', '--split', split,
                      '--generations-per-question', 4, '--output-dir', self.out / f'{name}-audit')
 
-    def baselines(self, legacy=False):
-        e1 = self.e1 if legacy else self.out / 'e1-train'
-        schedule = (42, 43, 44) if legacy else (44,)
-        interval = [] if legacy else ['--eval-steps', 100]
-        stages = ('E2', 'E3') if legacy else ('E2', 'E3', 'E4')
-        split = 'validation' if legacy else 'test'
-        if legacy:
-            print(f'# Run these commands at {LEGACY_CODE} with the original 0.5B preparation and E1.')
-            print('# Keep archived seed-42 artifacts for exact historical comparison.')
-        else:
-            print('# Prepare the audited 1.5B inputs in a new directory using an existing Hub cache.')
-            self.command('snapshots', '--sources', 'configs/sources-1.5b.json',
-                         '--profile', 'full', '--output-dir', self.prep)
-            self.run('e1-train', 'train', '--stage', 'E1', *interval)
-        self.weak_audit(e1)
-        if not legacy:
-            self.run('e1-test', 'evaluate', '--split', split, '--sampled-test', '--checkpoint-dir', e1)
-            self.audit_test('e1-test', split)
-        for seed in schedule:
-            for stage in stages:
-                tag = f's{seed}-{stage.lower()}' if legacy else stage.lower()
+    def baselines(self, seeds=(44,), steps=100, eval_steps=100, sft_eval_steps=100,
+                  data_config=None, seed_in_name=False):
+        e1 = self.out / 'e1-train'
+        data_args = ['--data-config', data_config] if data_config else []
+        self.command('snapshots', '--sources', 'configs/sources-1.5b.json', *data_args,
+                     '--profile', 'full', '--output-dir', self.prep)
+        self.run('e1-train', 'train', '--stage', 'E1', '--eval-steps', sft_eval_steps)
+        self.run('e1-test', 'evaluate', '--split', 'test', '--sampled-test', '--checkpoint-dir', e1)
+        self.audit_test('e1-test', 'test')
+        for seed in seeds:
+            prefix = f's{seed}-' if seed_in_name else ''
+            for stage in ('E2', 'E3', 'E4'):
+                tag = prefix + stage.lower()
                 parent = ['--sft-run', e1]
-                weak = ['--weak-admission', self.out / 'weak-admission.json'] if stage != 'E2' else []
                 self.run(f'{tag}-train', 'train', '--stage', stage, '--training-seed', seed,
-                         '--max-steps', 100, *interval, *parent, *weak)
+                         '--max-steps', steps, '--eval-steps', eval_steps, *parent)
                 self.audit_training(f'{tag}-train', f'{tag}-training-audit')
-                self.run(f'{tag}-{split}', 'evaluate', '--split', split, f'--sampled-{split}',
+                self.run(f'{tag}-test', 'evaluate', '--split', 'test', '--sampled-test',
                          '--checkpoint-dir', self.out / f'{tag}-train', *parent)
-                self.audit_test(f'{tag}-{split}', split)
-        if not legacy:
-            self.command('runner', 'replay-e4', '--training-audit', self.out / 'e3-training-audit',
-                         '--output-dir', self.out / 'e3-replay-e4')
-            for tag in ('e2', 'e4'):
-                self.command('runner', 'attribute-answers', f'--{tag}', self.out / f'{tag}-test',
-                             '--e3', self.out / 'e3-test', '--split', 'test',
-                             '--preparation-dir', self.prep, '--output-dir', self.out / f'heldout-{tag}-e3')
-            return
-        print('# Run the summary from the current checkout. For the original comparison, use the archived seed-42 audit paths.')
-        pairs = []
-        for seed in schedule:
-            pairs.extend(('--pair', seed,
-                          self.out / f's{seed}-e2-training-audit/metrics.json',
-                          self.out / f's{seed}-e2-validation-audit/metrics.json',
-                          self.out / f's{seed}-e3-training-audit/metrics.json',
-                          self.out / f's{seed}-e3-validation-audit/metrics.json'))
-        self.command('study_analysis', 'legacy-pairs', *pairs,
-                     '--output', self.out / 'legacy-comparison.json')
+                self.audit_test(f'{tag}-test', 'test')
+            self.command('runner', 'replay-e4',
+                         '--training-audit', self.out / f'{prefix}e3-training-audit',
+                         '--output-dir', self.out / f'{prefix}e3-replay-e4')
+            for arm in ('e2', 'e4'):
+                self.command('runner', 'attribute-answers', f'--{arm}', self.out / f'{prefix}{arm}-test',
+                             '--e3', self.out / f'{prefix}e3-test', '--split', 'test',
+                             '--preparation-dir', self.prep, '--output-dir',
+                             self.out / f'{prefix}heldout-{arm}-e3')
+
+    def closeout(self):
+        plan = read_json(CLOSEOUT_CONFIG)
+        config = self.out / 'data-config.json'
+        self.command('reproduce', 'closeout-data', '--output', config)
+        self.baselines(plan['grpo_seeds'], plan['grpo_steps'], plan['grpo_eval_steps'],
+                       plan['sft_eval_steps'], data_config=config, seed_in_name=True)
+        self.command('report', '--work-dir', self.out, '--preparation-dir', self.prep,
+                     '--baseline-only', '--no-plots', '--output-dir', self.out / 'baseline-report')
+        for seed in plan['grpo_seeds']:
+            for policy in REPAIR_POLICIES:
+                tag = f's{seed}-e5-{policy}'
+                same_seed = []
+                if policy == 'mixed':
+                    all_wrong = f's{seed}-e5-all_wrong'
+                    same_seed = ['--all-wrong-run', self.out / f'{all_wrong}-train',
+                                 '--all-wrong-audit', self.out / f'{all_wrong}-training-audit/metrics.json']
+                repair = self.out / f'{tag}-plan.json'
+                self.command('reproduce', 'repair-plan', '--preparation-dir', self.prep,
+                             '--seed', seed, '--policy', policy, '--output', repair, *same_seed)
+                parent = ['--sft-run', self.out / 'e1-train']
+                self.run(f'{tag}-train', 'train', '--stage', 'E5', '--training-seed', seed,
+                         '--max-steps', plan['grpo_steps'], '--eval-steps', plan['grpo_eval_steps'],
+                         '--repair-plan', repair, *parent)
+                self.audit_training(f'{tag}-train', f'{tag}-training-audit',
+                                    '--window-steps', plan['repair_window_steps'])
+                self.run(f'{tag}-test', 'evaluate', '--split', 'test', '--sampled-test',
+                         '--checkpoint-dir', self.out / f'{tag}-train', *parent)
+                self.audit_test(f'{tag}-test', 'test')
+        self.command('report', '--work-dir', self.out, '--preparation-dir', self.prep,
+                     '--output-dir', self.out / 'report')
 
     def probes(self):
         for name in ('enriched', 'random'):
             self.run(f'{name}-panel', 'repair-probe', '--checkpoint-dir', self.e1,
-                     '--panel', REPAIR_CONFIG_DIR / f'{name}-panel.json')
+                     '--panel', f'configs/repair-{name}-panel.json')
         self.command('runner', 'select-repair-cohort', '--probe', self.out / 'enriched-panel',
                      '--probe', self.out / 'random-panel', '--preparation-dir', self.prep,
                      '--output', self.out / 'cohort.json')
@@ -179,8 +201,7 @@ class CommandPlan:
                              '--output', plan, *source)
                 self.run(f'{tag}-train', 'train', '--stage', 'E5', '--training-seed', seed,
                          '--max-steps', self.config['max_steps'], '--eval-steps', self.config['max_steps'],
-                         '--repair-plan', plan, '--sft-run', self.e1,
-                         '--weak-admission', self.baseline / 'weak-admission.json')
+                         '--repair-plan', plan, '--sft-run', self.e1)
                 self.audit_training(f'{tag}-train', f'{tag}-audit',
                                     '--window-steps', self.config['window_steps'])
         for seed in self.config['seeds']:
@@ -197,65 +218,64 @@ class CommandPlan:
             self.command('runner', 'compare-repairs', '--preparation-dir', self.prep,
                          *pairs, '--output', self.out / f'contrast-{right}-{left}.json')
 
-    def gradient(self):
-        for seed in self.config['seeds']:
-            self.stage(f'gradient-s{seed}', 'repair_gradient',
-                       [*self.model_arguments(), '--checkpoint-dir', self.e1,
-                        '--probe-dir', self.bank, '--seed', seed])
-
     def offline(self):
         self.command('study_analysis', 'panel-rewards', '--probe-dir', self.bank,
                      '--preparation-dir', self.prep, '--output', self.out / 'panel-reward-counts.json')
-        review = REPAIR_CONFIG_DIR / 'archived-final-review.json'
+        review = 'configs/repair-archived-final-review.json'
         print(f'# Add --review-file {review} only for the original archived bank.')
         self.command('runner', 'repair-curve', '--probe', self.bank, '--preparation-dir', self.prep,
                      '--output', self.out / 'repair-curve.json')
-        gradients = []
-        for seed in self.config['seeds']:
-            gradient = self.out / f'gradient-s{seed}'
-            gradients.extend(('--run-dir', gradient))
-            self.allocate(self.bank, f'allocation-gradient-s{seed}', '--gradient-dir', gradient)
-            for policy in self.config['policies']:
-                tag = f's{seed}-{policy}-test'
-                self.allocate(self.out / tag, f'allocation-{tag}')
-        self.command('study_analysis', 'gradient-directions', *gradients,
-                     '--output', self.out / 'gradient-directions.json')
-
-    def allocate(self, source, name, *args):
-        self.command('repair_allocation', '--probe-dir', source, '--preparation-dir', self.prep,
-                     '--output', self.out / f'{name}.json', *args)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     preview = commands.add_parser('preview', help='print reviewable commands without running them')
-    preview.add_argument('section', choices=('legacy', 'baselines', 'probes', 'online', 'gradient', 'offline'))
+    preview.add_argument('section', choices=('closeout', 'baselines', 'probes', 'online', 'offline'))
     preview.add_argument('--python', default='python3', help='Python interpreter in the pinned environment')
     preview.add_argument('--work-dir', required=True, help='existing parent for new experiment outputs')
-    preview.add_argument('--baseline-dir', help='directory containing e1-train and weak-admission.json')
+    preview.add_argument('--baseline-dir', help='directory containing e1-train')
     preview.add_argument('--sft-run', help='existing E1 run, used outside baselines')
-    preview.add_argument('--probe-dir', help='existing random-panel run for gradient and offline')
+    preview.add_argument('--probe-dir', help='existing random-panel run for offline analysis')
     preview.add_argument('--preparation-dir', required=True, help='prepared full GSM8K split')
     preview.add_argument('--model-dir', required=True, help='pinned local model snapshot')
     plan = commands.add_parser('repair-plan', help='write one frozen E5 policy and its withdrawal caps')
     plan.add_argument('--seed', type=int, required=True)
     plan.add_argument('--policy', choices=('all_wrong', 'mixed', 'weak_control', 'tag_priority'), required=True)
+    plan.add_argument('--preparation-dir', help='use the full closeout splits instead of the historical E5 cohort')
     plan.add_argument('--all-wrong-run')
     plan.add_argument('--all-wrong-audit', help='metrics.json from the verified all-wrong training audit')
     plan.add_argument('--output', required=True)
+    data = commands.add_parser('closeout-data', help='combine fixed GSM8K sizes and known training exclusions')
+    data.add_argument('--output', required=True)
+    panel = commands.add_parser('closeout-panel', help='freeze audited probe IDs present in the prepared split')
+    panel.add_argument('--preparation-dir', required=True)
+    panel.add_argument('--output', required=True)
     args = parser.parse_args()
+    if args.command == 'closeout-data':
+        write_json(args.output, closeout_data_config(read_json(CLOSEOUT_CONFIG)))
+        return
+    if args.command == 'closeout-panel':
+        design = read_json(CLOSEOUT_CONFIG)
+        splits, _, _ = prepared_inputs(args.preparation_dir, design['profile'])
+        excluded = set(closeout_data_config(design)['excluded_train_indices'])
+        available = {row['sample_id'] for row in splits['grpo'] if row['source_index'] not in excluded}
+        panel = load_repair_panel(ROOT / design['probe_panel'])
+        panel['sample_ids'] = [q for q in panel['sample_ids'] if q in available]
+        if not panel['sample_ids']:
+            raise ValueError('no screened probe IDs in prepared GRPO split')
+        write_json(args.output, panel)
+        return
     if args.command == 'repair-plan':
-        value = repair_plan(ROOT / REPAIR_CONFIG, args.seed, args.policy, args.all_wrong_run, args.all_wrong_audit)
+        design = (closeout_repair_design(read_json(CLOSEOUT_CONFIG), args.preparation_dir)
+                  if args.preparation_dir else read_json(ROOT / REPAIR_CONFIG))
+        value = repair_plan(design, args.seed, args.policy, args.all_wrong_run, args.all_wrong_audit)
         write_json(args.output, value)
         return
     print('# From the repository root, enable local imports and keep Hub access offline.')
     print('export PYTHONPATH=src HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1')
     commands = CommandPlan(args)
-    if args.section == 'legacy':
-        commands.baselines(legacy=True)
-    else:
-        getattr(commands, args.section)()
+    getattr(commands, args.section)()
 
 
 if __name__ == '__main__':

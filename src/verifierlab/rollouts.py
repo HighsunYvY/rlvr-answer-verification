@@ -9,6 +9,20 @@ from .experiment import ROOT, checkpoint, file_identity, fingerprint, load_polic
 from .generate import completion_record
 
 
+def load_repair_panel(path):
+    """Resolve a screened draw to the ordered sample IDs used in generation."""
+    panel = read_json(path)
+    screening = panel.pop('screening', None)
+    if screening is not None:
+        drawn = screening['drawn_ids']
+        excluded = screening['excluded_before_generation']
+        if ('sample_ids' in panel or len(drawn) != len(set(drawn))
+                or not excluded.keys() <= set(drawn)):
+            raise ValueError('inconsistent repair panel screening')
+        panel['sample_ids'] = [q for q in drawn if q not in excluded]
+    return panel
+
+
 def group_signal(rows):
     total = [0.2 * r['format_reward'] + r['weak_accuracy_reward'] for r in rows]
     accuracy = [r['weak_accuracy_reward'] for r in rows]
@@ -45,7 +59,7 @@ def run_rollouts(preparation_dir, model_dir, output_dir, profile='smoke', mode='
     decode = read_json(ROOT / 'configs/evaluation.yaml')['generation'].copy()
     prompt_limit = None
     if grouped:
-        source = read_json(ROOT / 'configs/grpo_weak.yaml')
+        source = read_json(ROOT / 'configs/grpo.yaml')
         opts = {**source['trainer'], **source['profiles'][profile]}
         prompt_limit = opts['max_prompt_length']
         decode = {'do_sample': True, 'max_new_tokens': opts['max_completion_length'],

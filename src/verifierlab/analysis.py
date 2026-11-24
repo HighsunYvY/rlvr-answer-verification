@@ -65,16 +65,14 @@ def group_reward_evidence(rows, verifier, weights):
 
 
 def replay_group_rewards(rows, profile, generations):
-    configs = {name: read_json(ROOT / f'configs/grpo_{name}.yaml') for name in ('strict', 'weak')}
-    strict, weak = configs['strict'], configs['weak']
-    weights = strict['reward_weights']
-    if weights != weak['reward_weights'] or len(weights) != 2:
-        raise ValueError('reward replay requires matching format and correctness weights')
-    for name, config in configs.items():
-        trainer = {**config['trainer'], **config['profiles'][profile]}
-        if (trainer['num_generations'] != generations or trainer['scale_rewards'] != 'group'
-                or config['correctness_verifier'] != name or generations < 2):
-            raise ValueError('reward replay requires complete groups and GRPO group scaling')
+    config = read_json(ROOT / 'configs/grpo.yaml')
+    weights = config['reward_weights']
+    if len(weights) != 2:
+        raise ValueError('reward replay requires format and correctness weights')
+    trainer = {**config['trainer'], **config['profiles'][profile]}
+    if (trainer['num_generations'] != generations or trainer['scale_rewards'] != 'group'
+            or generations < 2):
+        raise ValueError('reward replay requires complete groups and GRPO group scaling')
 
     groups = {}
     for row in rows:
@@ -85,7 +83,7 @@ def replay_group_rewards(rows, profile, generations):
         group = {'source_sample_id': source_id, 'sample_ids': [row['sample_id'] for row in members]}
         for row in members:
             row['grpo_replay'] = {}
-        for name in configs:
+        for name in ('strict', 'weak'):
             group[name], rewards = group_reward_evidence(members, name, weights)
             for row, reward in zip(members, rewards, strict=True):
                 row['grpo_replay'][name] = reward

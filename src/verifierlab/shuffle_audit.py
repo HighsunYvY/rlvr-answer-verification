@@ -6,7 +6,7 @@ from statistics import mean
 
 from .analysis import diagnose_scored_row
 from .attribution import follows_equals
-from .experiment import read_json, write_json
+from .experiment import file_identity, read_json, verify_inventory, write_json
 from .rewards import shuffled_weak_rewards, weak_shuffle_probabilities
 from .verifier import weak_match_spans
 
@@ -18,11 +18,14 @@ def replay_e4(source, output, group_size=4, training_audit=False):
     weights = [0.2, 1.0]
     groups = []
     if training_audit:
-        metrics = read_json(source / 'metrics.json')
+        metrics_path = source / 'metrics.json'
+        metrics = read_json(metrics_path)
         if metrics['format_and_correctness_weights'] != weights or metrics['group_size'] != group_size:
             raise ValueError('training audit reward settings differ from E4 replay settings')
         reward_components = {0.0: (False, 0.0), 0.2: (False, 1.0),
                              1.0: (True, 0.0), 1.2: (True, 1.0)}
+        if 'training_groups_sha256' in metrics:
+            verify_inventory(source, {'training-groups.jsonl': metrics['training_groups_sha256']})
         with (source / 'training-groups.jsonl').open() as stream:
             for line in stream:
                 group = json.loads(line)
@@ -88,6 +91,8 @@ def replay_e4(source, output, group_size=4, training_audit=False):
     summary = {'source': str(source.resolve()), 'training_audit': training_audit, 'group_size': group_size,
                'groups': len(groups), 'completions': len(groups) * group_size,
                'counts': dict(totals), 'verified_reward_multiset_groups': len(groups)}
+    if training_audit:
+        summary['source_training_audit_sha256'] = file_identity(metrics_path)['sha256']
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / 'metrics.json', summary)

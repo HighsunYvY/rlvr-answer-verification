@@ -4,7 +4,7 @@
 
 锁文件沿用原始解析的字节和发行包哈希。锁 SHA256 为 `49124d00007b54fdb0d59d32d58f5c55f4fc36bb6bc79ee5b8c3890578393402`。新主机根据解释器、驱动和 GPU 预检结果选择兼容的环境。
 
-环境安装、复用及验证命令见[实验手册](../docs/experiment.md#gpu-主机与环境)。
+环境复用及运行准备见[实验手册](../docs/experiment.md#准备运行)。
 editable 构建使用锁中已安装的 setuptools。普通包取自 PyPI，torch 取自 PyTorch cu128 index。
 索引选择使用显式的 `--torch-backend cu128`，锁文件注释记录实际解析索引。
 

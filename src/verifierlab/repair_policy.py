@@ -6,6 +6,9 @@ from .evaluate import diagnose_final_answer
 from .verifier import normalize_number
 
 
+_SINGLE_WITHDRAWAL_POLICIES = ('random_single', 'single_error')
+
+
 def tag_priority_accuracy_reward(row):
     if normalize_number(row['parsed_answer']) is not None:
         return row['strict_accuracy_reward']
@@ -18,7 +21,7 @@ class RepairPolicy:
         self.seed = seed
         self.window = plan['window_steps']
         self.caps = plan['caps']
-        if self.policy not in ('mixed', 'all_wrong', 'weak_control', 'tag_priority'):
+        if self.policy not in ('mixed', 'all_wrong', 'weak_control', 'tag_priority', *_SINGLE_WITHDRAWAL_POLICIES):
             raise ValueError('unknown repair policy')
         if (type(self.window) is not int or self.window <= 0 or not isinstance(self.caps, list)
                 or len(self.caps) != (steps + self.window - 1) // self.window
@@ -38,10 +41,15 @@ class RepairPolicy:
             context = {0: 'all_wrong', len(flags): 'all_correct'}.get(sum(flags), 'mixed')
         eligible = [i for i, row in enumerate(members) if row['weak_positive'] and not flags[i]]
         source = members[0]['source_sample_id']
+        applies = known and (self.policy == context or self.policy in _SINGLE_WITHDRAWAL_POLICIES)
+        if self.policy == 'single_error':
+            # With one false award and no missed correct answer, the change restores the strict reward vector.
+            applies = applies and len(eligible) == 1 and all(
+                row['weak_positive'] or not row['strict_correct'] for row in members)
         if partition == 'train':
             if self.policy == 'tag_priority':
                 scores = [tag_priority_accuracy_reward(row) for row in members]
-            elif self.policy == context and eligible and source not in self.used_ids:
+            elif applies and eligible and source not in self.used_ids:
                 window = step // self.window
                 if self.spent[window] < self.caps[window]:
                     rng = Random(f'repair-v1:{self.seed}:{step}:{source}:{group_index}')

@@ -6,11 +6,28 @@ from pathlib import Path
 from statistics import mean
 
 from .analysis import diagnose_scored_row, group_reward_evidence
-from .experiment import prepared_inputs, read_json, write_json
+from .experiment import prepared_inputs, read_json, training_segments, write_json
+from .training_audit import reward_batches
 
 
 def groups_from_run(directory, report):
     if report['stage'] in ('E2', 'E3', 'E4', 'E5'):
+        if report.get('resumed_report_sha256'):
+            steps = report['optimizer_steps']
+            for path, source, start, end in training_segments(directory, report):
+                for call, step, _, groups, rows, part in reward_batches(
+                    path, source, 4, start, end, checkpoint_prefix=end < steps
+                ):
+                    if step < start:
+                        continue
+                    for offset, group in enumerate(groups):
+                        members = rows[4 * offset:4 * (offset + 1)]
+                        expected = [f'call{call}:{4 * offset + i}' for i in range(4)]
+                        if ([r['sample_id'] for r in members] != expected
+                                or any(r['source_sample_id'] != group['sample_id'] for r in members)):
+                            raise ValueError('incomplete or misaligned trainer group')
+                        yield ('train' if part == 'train' else f'{part}-{step}'), members
+            return
         with (directory / 'reward-rollouts.jsonl').open() as raw, (directory / 'reward-groups.jsonl').open() as log:
             for call in map(json.loads, log):
                 for k, group in enumerate(call['groups']):

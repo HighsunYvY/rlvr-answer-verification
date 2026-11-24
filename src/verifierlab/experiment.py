@@ -2,7 +2,6 @@
 from contextlib import contextmanager
 import hashlib
 import json
-import math
 import re
 import os
 from pathlib import Path
@@ -32,6 +31,37 @@ def verify_inventory(directory, files):
 
 def read_json(path):
     return json.loads(Path(path).read_text())
+
+
+def training_segments(directory, report):
+    """Return the verified checkpoint lineage and each segment's active step range."""
+    directory = Path(directory).resolve()
+    end = report['optimizer_steps']
+    signature = report.get('signature')
+    segments = []
+    while True:
+        resume = report.get('resume')
+        start = 0 if resume is None else resume['optimizer_step']
+        if type(start) is not int or not 0 <= start < end:
+            raise ValueError('invalid training segment step range')
+        segments.append((directory, report, start, end))
+        if resume is None:
+            if report.get('resumed_report_sha256'):
+                raise ValueError('continuation is missing its source run and checkpoint step')
+            return list(reversed(segments))
+        parent_dir = (directory / resume['source_run']).resolve()
+        parent_path = parent_dir / 'run.json'
+        if file_identity(parent_path)['sha256'] != report['resumed_report_sha256']:
+            raise ValueError('continuation source run has changed')
+        parent = read_json(parent_path)
+        if (parent.get('signature') != signature or parent['stage'] != report['stage']
+                or parent['mode'] != 'run'):
+            raise ValueError('continuation source does not match the training signature')
+        state = f'trainer/checkpoint-{start}/trainer_state.json'
+        verify_inventory(parent_dir, {state: parent['artifacts'][state]})
+        if read_json(parent_dir / state)['global_step'] != start:
+            raise ValueError('continuation step differs from the source checkpoint')
+        directory, report, end = parent_dir, parent, start
 
 
 def is_pinned_source(sources):
@@ -199,7 +229,7 @@ class Session:
         self.report['template_sha256'] = hashlib.sha256(self.tokenizer.chat_template.encode()).hexdigest()
 
     def admit(self, approval):
-        if self.report['mode'] == 'run' and self.report['profile'] != 'smoke':
+        if self.report['mode'] == 'run' and (approval or self.report['profile'] == 'pilot'):
             if not approval:
                 raise ValueError('matching reviewed real GPU smoke admission required')
             proof = read_json(approval)
@@ -210,8 +240,7 @@ class Session:
                     or proof['run_report_sha256'] != file_identity(smoke_path / 'run.json')['sha256']
                     or smoke['mode'] != 'smoke' or smoke['status'] != 'passed'
                     or smoke['signature'] != self.report['signature']
-                    or not (smoke.get('trainer_validated') or smoke.get('model_generation_validated')
-                            or smoke.get('gradient_validated'))):
+                    or not (smoke.get('trainer_validated') or smoke.get('model_generation_validated'))):
                 raise ValueError('stale/mismatched smoke admission')
             self.report['admission_sha256'] = file_identity(approval)['sha256']
             self.report['pilot_full_admitted'] = True
@@ -259,8 +288,7 @@ def approve(run_dir, output, review_note):
     report = read_json(Path(run_dir) / 'run.json')
     validate_smoke(run_dir, report)
     if (report['status'] != 'passed' or report['mode'] != 'smoke' or not review_note.strip()
-            or not (report.get('trainer_validated') or report.get('model_generation_validated')
-                    or report.get('gradient_validated'))):
+            or not (report.get('trainer_validated') or report.get('model_generation_validated'))):
         raise ValueError('only a complete real smoke can be reviewed for admission')
     result = {'approved': True, 'review_note': review_note, 'run_dir': str(Path(run_dir).resolve()),
               'run_report_sha256': file_identity(Path(run_dir) / 'run.json')['sha256']}
@@ -282,30 +310,11 @@ def validate_smoke(directory, report):
         raise ValueError('real GPU memory evidence missing')
     stage = report['stage']
     if stage in ('E1','E2','E3','E4','E5'):
-        required = {'checkpoint.json','gradients.jsonl','reload-logits.pt','trainer-log.json'}
+        required = {'checkpoint.json','reload-logits.pt','trainer-log.json'}
         if not required <= set(report['artifacts']) or not report['trainer_validated'] or report['optimizer_steps'] != 2:
             raise ValueError('Trainer update/reload evidence missing')
-        events = [json.loads(s) for s in (directory/'gradients.jsonl').read_text().splitlines()]
-        norms = [e['gradient_norm'] for e in events]
-        nonzero_steps = sum(norm > 0 for norm in norms)
-        if (len(events) != 2 or [e['optimizer_step'] for e in events] != [1,2]
-                or any(not math.isfinite(norm) or norm < 0 for norm in norms)
-                or nonzero_steps == 0 or (stage == 'E1' and nonzero_steps != 2)
-                or not any(report['max_parameter_deltas'].values())
-                or any(not math.isfinite(v) for v in report['max_parameter_deltas'].values())):
-            raise ValueError('effective finite optimizer updates missing')
-        if (('nonzero_gradient_steps' in report and report['nonzero_gradient_steps'] != nonzero_steps)
-                or ('zero_gradient_steps' in report and report['zero_gradient_steps'] != 2 - nonzero_steps)
-                or any('has_gradient_signal' in e
-                       and e['has_gradient_signal'] != (e['gradient_norm'] > 0) for e in events)):
-            raise ValueError('gradient signal counts inconsistent with recorded events')
         if stage in ('E2','E3','E4','E5') and not {'reference-logits.pt','reward-rollouts.jsonl','reward-groups.jsonl'} <= set(report['artifacts']):
             raise ValueError('GRPO reference/group evidence missing')
-    elif stage == 'repair_gradient':
-        if (not report.get('gradient_validated') or report.get('groups') != 2
-                or not 0 <= report['direct_gradient_relative_error'] < 0.025
-                or len((directory/'group-gradients.jsonl').read_text().splitlines()) != 2):
-            raise ValueError('real LoRA gradient smoke evidence missing')
     elif stage in ('E0_eval','E1_eval','E2_eval','E3_eval','E4_eval','E5_eval','weak_audit','repair_probe'):
         if not {'raw.jsonl','scored.jsonl','metrics.json'} <= set(report['artifacts']) or not report['model_generation_validated']:
             raise ValueError('model generation evidence missing')

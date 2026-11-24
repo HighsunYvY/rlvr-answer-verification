@@ -5,7 +5,7 @@ from itertools import islice
 from pathlib import Path
 
 from .analysis import diagnose_scored_row, group_reward_evidence
-from .experiment import prepared_inputs, read_json, verify_inventory, write_json
+from .experiment import file_identity, prepared_inputs, read_json, training_segments, verify_inventory, write_json
 from .rewards import completion_text, shuffled_weak_rewards
 from .repair_policy import RepairPolicy, select_frozen_rows
 
@@ -32,10 +32,16 @@ def audit_group(rows, verifier, weights, recorded):
     for row, s, w, actual in zip(rows, strict_members, weak_members, applied_members, strict=True):
         correct = row['explicit_final_correct']
         paid_wrong = correct is False and row['weak_positive']
+        applied_award = row[f'{verifier}_accuracy_reward'] == 1
         positive_paid_wrong = paid_wrong and w['sign'] == 'positive'
         counts['explicit_final_correct'] += correct is True
+        counts['explicit_final_wrong'] += correct is False
         counts['explicit_final_undetermined'] += correct is None
         counts['weak_rewarded_wrong'] += paid_wrong
+        counts['applied_rewarded_wrong'] += correct is False and applied_award
+        counts['weak_wrong_awards_withdrawn'] += paid_wrong and not applied_award
+        counts['wrong_awards_added_over_weak'] += correct is False and applied_award and not row['weak_positive']
+        counts['weak_correct_awards_withdrawn'] += correct is True and row['weak_positive'] and not applied_award
         counts['weak_rewarded_wrong_positive_under_weak'] += positive_paid_wrong
         counts['weak_rewarded_wrong_became_positive'] += positive_paid_wrong and s['sign'] != 'positive'
         counts['weak_rewarded_wrong_positive_under_applied'] += paid_wrong and actual['sign'] == 'positive'
@@ -65,6 +71,40 @@ def audit_group(rows, verifier, weights, recorded):
     return counts, {'strict': strict, 'weak': weak, 'members': members}
 
 
+def reward_batches(directory, report, generations, start, end, checkpoint_prefix):
+    filenames = ('reward-inputs.jsonl', 'reward-groups.jsonl', 'reward-rollouts.jsonl')
+    verify_inventory(directory, {name: report['artifacts'][name] for name in filenames})
+    next_step = start
+    with (directory / filenames[0]).open() as inputs, (directory / filenames[1]).open() as recorded, \
+            (directory / filenames[2]).open() as rollouts:
+        for call_id, (input_line, group_line) in enumerate(zip(inputs, recorded, strict=True)):
+            batch, logged = json.loads(input_line), json.loads(group_line)
+            step = batch['optimizer_step']
+            if (batch['call'] != call_id or logged['call'] != call_id
+                    or logged['optimizer_step'] != step or type(step) is not int or not 0 <= step <= end):
+                raise ValueError(f'call/step mismatch at call {call_id}')
+            logged_groups = logged['groups']
+            fields = ('sample_id', 'partition', 'prompts', 'completions', 'ground_truth', 'completion_ids')
+            count = len(logged_groups) * generations
+            rows = [json.loads(line) for line in islice(rollouts, count)]
+            if not count or len(rows) != count or any(len(batch[name]) != count for name in fields):
+                raise ValueError(f'incomplete reward batch at call {call_id}')
+            parts = {group['partition'] for group in logged_groups}
+            if len(parts) != 1 or not parts <= {'train', 'validation'}:
+                raise ValueError(f'unknown or mixed partitions at call {call_id}')
+            partition = next(iter(parts))
+            if partition == 'train':
+                if step != next_step or step >= end:
+                    raise ValueError('expected one training generation call before each optimizer step')
+                next_step += 1
+            yield call_id, step, batch, logged_groups, rows, partition
+            if checkpoint_prefix and next_step == end:
+                # The interrupted segment may have sampled more groups after the saved checkpoint.
+                break
+        if next_step != end or (not checkpoint_prefix and next(rollouts, None) is not None):
+            raise ValueError('incomplete optimizer-step coverage or excess rollout rows')
+
+
 def audit_training(run_dir, preparation_dir, output_dir, window_steps=25):
     if type(window_steps) is not int or window_steps <= 0:
         raise ValueError('window size must be a positive integer')
@@ -77,12 +117,12 @@ def audit_training(run_dir, preparation_dir, output_dir, window_steps=25):
     weights = report['settings']['reward_weights']
     verifier = {'E2': 'strict', 'E3': 'weak', 'E4': 'shuffled_weak', 'E5': 'repair'}.get(stage)
     if (not verifier or report['status'] != 'passed' or report['mode'] != 'run'
-            or not report['trainer_validated'] or report.get('resumed_report_sha256')
+            or not report['trainer_validated'] or (stage == 'E5' and report.get('resume'))
             or report['environment']['packages']['trl']['installed'] != '0.24.0'
             or resolved['scale_rewards'] != 'group' or resolved['num_iterations'] != 1
             or resolved['mask_truncated_completions'] is not False
             or generations < 2 or len(weights) != 2 or steps != report['settings']['max_steps']):
-        raise ValueError('replay requires a complete fresh TRL 0.24.0 GRPO run with group-scaled rewards')
+        raise ValueError('replay requires a complete TRL 0.24.0 GRPO run with group-scaled rewards')
 
     splits, _, preparation = prepared_inputs(preparation_dir, report['profile'])
     if report['manifest_sha256'] != preparation['split_manifest_sha256']:
@@ -95,29 +135,13 @@ def audit_training(run_dir, preparation_dir, output_dir, window_steps=25):
             splits[name] = select_frozen_rows(splits[name], plan[field])
     references = {part: {r['sample_id']: r for r in splits[split]}
                   for part, split in (('train', 'grpo'), ('validation', 'validation'))}
-    filenames = ('reward-inputs.jsonl', 'reward-groups.jsonl', 'reward-rollouts.jsonl')
-    verify_inventory(directory, {name: report['artifacts'][name] for name in filenames})
-
-    total, windows, groups, seen_train_steps = Counter(), {}, [], set()
+    total, windows, groups = Counter(), {}, []
     validation_rows = 0
-    with (directory / filenames[0]).open() as inputs, (directory / filenames[1]).open() as recorded, \
-            (directory / filenames[2]).open() as rollouts:
-        for call_id, (input_line, group_line) in enumerate(zip(inputs, recorded, strict=True)):
-            batch, logged = json.loads(input_line), json.loads(group_line)
-            step = batch['optimizer_step']
-            if (batch['call'] != call_id or logged['call'] != call_id
-                    or logged['optimizer_step'] != step or type(step) is not int or not 0 <= step <= steps):
-                raise ValueError(f'call/step mismatch at call {call_id}')
-            logged_groups = logged['groups']
-            fields = ('sample_id', 'partition', 'prompts', 'completions', 'ground_truth', 'completion_ids')
-            count = len(logged_groups) * generations
-            rows = [json.loads(line) for line in islice(rollouts, count)]
-            if not count or len(rows) != count or any(len(batch[name]) != count for name in fields):
-                raise ValueError(f'incomplete reward batch at call {call_id}')
-            parts = {group['partition'] for group in logged_groups}
-            if len(parts) != 1 or not parts <= references.keys():
-                raise ValueError(f'unknown or mixed partitions at call {call_id}')
-            partition = next(iter(parts))
+    segments = training_segments(directory, report)
+    for run_dir, segment, segment_start, segment_end in segments:
+        batches = reward_batches(run_dir, segment, generations, segment_start, segment_end,
+                                 checkpoint_prefix=segment_end < steps)
+        for call_id, step, batch, logged_groups, rows, partition in batches:
             for group_index, group in enumerate(logged_groups):
                 start = group_index * generations
                 source_id = group['sample_id']
@@ -139,7 +163,8 @@ def audit_training(run_dir, preparation_dir, output_dir, window_steps=25):
                     if ledger != group['repair'] or saved != [row['repair_accuracy_reward'] for row in members]:
                         raise ValueError(f'repair allocation disagrees with policy at call {call_id}')
                 if partition == 'validation':
-                    validation_rows += generations
+                    if step >= segment_start:
+                        validation_rows += generations
                     continue
                 if verifier == 'shuffled_weak':
                     shuffled = shuffled_weak_rewards(members, report['settings']['seed'], partition,
@@ -153,12 +178,8 @@ def audit_training(run_dir, preparation_dir, output_dir, window_steps=25):
                 windows.setdefault(step // window_steps, Counter()).update(counts)
                 groups.append({'call': call_id, 'completed_steps_before_sampling': step,
                                'source_sample_id': source_id, **evidence})
-            if partition == 'train':
-                if step >= steps or step in seen_train_steps:
-                    raise ValueError('expected one training generation call before each optimizer step')
-                seen_train_steps.add(step)
-        if next(rollouts, None) is not None or seen_train_steps != set(range(steps)):
-            raise ValueError('incomplete optimizer-step coverage or excess rollout rows')
+                if len(segments) > 1:
+                    groups[-1]['source_run'] = str(run_dir)
 
     summary = {'source_run': str(directory.resolve()), 'stage': stage, 'applied_verifier': verifier,
                'optimizer_steps': steps, 'window_steps': window_steps, 'group_size': generations,
@@ -166,10 +187,16 @@ def audit_training(run_dir, preparation_dir, output_dir, window_steps=25):
                'validation_completions_excluded': validation_rows, 'training': dict(total),
                'windows': [{'optimizer_updates': [index * window_steps + 1, min((index + 1) * window_steps, steps)],
                             **dict(counts)} for index, counts in sorted(windows.items())]}
+    summary['source_run_sha256'] = file_identity(directory / 'run.json')['sha256']
+    if len(segments) > 1:
+        summary['segments'] = [{'source_run': str(path), 'optimizer_updates': [start + 1, end]}
+                               for path, _, start, end in segments]
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=False)
-    with (output / 'training-groups.jsonl').open('x') as stream:
+    group_path = output / 'training-groups.jsonl'
+    with group_path.open('x') as stream:
         for group in groups:
             stream.write(json.dumps(group, ensure_ascii=False) + '\n')
+    summary['training_groups_sha256'] = file_identity(group_path)['sha256']
     write_json(output / 'metrics.json', summary)
     return summary

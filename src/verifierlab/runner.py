@@ -5,7 +5,7 @@ import json
 from .analysis import analyze, audit_answers
 from .attribution import attribute_answers
 from .experiment import approve, read_json
-from .rollouts import approve_weak, run_rollouts
+from .rollouts import approve_weak, load_repair_panel, run_rollouts
 from .repair_replay import replay_repairs
 from .repair_study import compare_repair_evaluations, repair_curve, select_cohort
 from .shuffle_audit import replay_e4
@@ -21,8 +21,8 @@ def main():
         cmd.add_argument('--preparation-dir', required=True)
         cmd.add_argument('--model-dir', required=True)
         cmd.add_argument('--output-dir', required=True)
-        cmd.add_argument('--profile', choices=['smoke', 'pilot', 'full'], default='smoke')
-        cmd.add_argument('--mode', choices=['smoke', 'run'], default='smoke')
+        cmd.add_argument('--profile', choices=['smoke', 'pilot', 'full'], default='full')
+        cmd.add_argument('--mode', choices=['smoke', 'run'], default='run')
         cmd.add_argument('--admission')
         cmd.add_argument('--sft-run')
         if name == 'train':
@@ -31,7 +31,7 @@ def main():
             cmd.add_argument('--weak-admission')
             cmd.add_argument('--resume-from-checkpoint')
             cmd.add_argument('--max-steps', type=int,
-                             help='GRPO step budget override; requires matching smoke admission')
+                             help='override the GRPO optimizer-step budget')
             cmd.add_argument('--training-seed', type=int,
                              help='set GRPO model and data-loader seeds for matched runs')
             cmd.add_argument('--eval-steps', type=int,
@@ -122,7 +122,7 @@ def main():
                     args.admission, weak_audit=args.command == 'weak-audit',
                     sampled_validation=getattr(args, 'sampled_validation', False),
                     sampled_test=getattr(args, 'sampled_test', False),
-                    repair_panel=read_json(args.panel) if args.command == 'repair-probe' else None)
+                    repair_panel=load_repair_panel(args.panel) if args.command == 'repair-probe' else None)
     elif args.command in ('admit', 'admit-weak'):
         operation = approve if args.command == 'admit' else approve_weak
         result = operation(args.run_dir, args.output, args.review_note)

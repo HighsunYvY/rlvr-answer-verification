@@ -39,7 +39,8 @@ def prepare_main(argv=None):
             raise ValueError('test row count does not match the audit')
         excluded = test_exclusion_indices(audit)
     splits, manifest = make_splits(train, test, config['profiles'][args.profile], config['seed'],
-                                    excluded_test_indices=excluded)
+                                    excluded_test_indices=excluded,
+                                    excluded_train_indices=config.get('excluded_train_indices', ()))
     if excluded:
         manifest['test_audit'] = audit
     manifest.update(data_config=config, profile=args.profile, source_revision=args.source_revision,

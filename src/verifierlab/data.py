@@ -69,7 +69,8 @@ def grpo_record(row):
     return {k: row[k] for k in ("sample_id", "prompt", "ground_truth")}
 
 
-def make_splits(train, test, sizes, seed=42, *, excluded_test_indices=()):
+def make_splits(train, test, sizes, seed=42, *, excluded_test_indices=(),
+                excluded_train_indices=()):
     """Input is ordered raw rows. First occurrence wins, official test has priority.
 
     Duplicate questions in train/test are removed from train, even if the test row
@@ -80,6 +81,10 @@ def make_splits(train, test, sizes, seed=42, *, excluded_test_indices=()):
         raise ValueError("sizes must specify four nonnegative integer counts")
     seen, pools, dropped = set(), {}, {"train": 0, "test": 0}
     excluded = set(excluded_test_indices)
+    excluded_train = set(excluded_train_indices)
+    if any(type(i) is not int or not 0 <= i < len(train) for i in excluded_train):
+        raise ValueError("invalid train exclusion index")
+    excluded_questions = {question_key(train[i]["question"]) for i in excluded_train}
     for split, rows in (("test", test), ("train", train)):
         pool = []
         for i, row in enumerate(rows):
@@ -94,6 +99,8 @@ def make_splits(train, test, sizes, seed=42, *, excluded_test_indices=()):
             pool.append(parsed)
         # Independent streams keep test selection independent of train sizes.
         random.Random(f"{seed}:{split}").shuffle(pool)
+        if split == "train":
+            pool = [row for row in pool if row["question_hash"] not in excluded_questions]
         pools[split] = pool
     if sum(sizes[k] for k in names[:3]) > len(pools['train']) or sizes['test'] > len(pools['test']):
         raise ValueError("insufficient unique samples for requested sizes")

@@ -64,7 +64,8 @@ def freeze_data(train, test, config, profile, output, source, *, test_audit=None
         raise ValueError('test row count does not match the audit')
     excluded = test_exclusion_indices(test_audit) if test_audit is not None else ()
     splits, manifest = make_splits(train, test, config['profiles'][profile], config['seed'],
-                                   excluded_test_indices=excluded)
+                                   excluded_test_indices=excluded,
+                                   excluded_train_indices=config.get('excluded_train_indices', ()))
     output = Path(output)
     manifest.update(source=source, profile=profile, data_config=config, files={})
     if test_audit is not None:

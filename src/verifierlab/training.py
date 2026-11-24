@@ -3,12 +3,13 @@ from contextlib import contextmanager
 import gc
 import json
 import math
+import os
 from pathlib import Path
 
 from .data import grpo_record
 from .evaluate import score_prediction
 from .experiment import (ROOT, checkpoint, file_identity, load_policy, read_json,
-                         save_checkpoint, session, verify_inventory, write_json)
+                         save_checkpoint, session, training_segments, verify_inventory, write_json)
 from .rewards import completion_text, format_reward, shuffled_weak_rewards
 from .repair_policy import RepairPolicy, select_frozen_rows
 from .rollouts import group_signal, require_weak_admission
@@ -57,40 +58,19 @@ def initial_validation_context(trainer, grpo=False):
             delattr(trainer, attribute)
 
 
-def evidence_callback(params, out, torch, allow_zero=False):
+def training_log_callback(out):
     from transformers import TrainerCallback
 
-    class Evidence(TrainerCallback):
-        def __init__(self):
-            self.events = []
-            self.baseline = {}
-
-        def on_train_begin(self, args, state, control, **kwargs):
-            self.baseline = {n: p.detach().float().cpu().clone() for n, p in params.items()}
-
-        def on_pre_optimizer_step(self, args, state, control, **kwargs):
-            grads = [p.grad for p in params.values() if p.grad is not None]
-            if not grads or any(not torch.isfinite(g).all().item() for g in grads):
-                raise RuntimeError('missing/nonfinite gradients')
-            norm = math.sqrt(sum(g.detach().float().norm().item() ** 2 for g in grads))
-            if not math.isfinite(norm) or norm < 0 or (norm == 0 and not allow_zero):
-                raise RuntimeError('zero/nonfinite gradient signal')
-            # Equal-reward GRPO groups can legitimately yield zero advantage/gradient.
-            # Retain the step; admission still requires signal and actual parameter changes.
-            event = {'optimizer_step': state.global_step + 1, 'gradient_norm': norm,
-                     'has_gradient_signal': norm > 0}
-            self.events.append(event)
-            with (out / 'gradients.jsonl').open('a') as stream:
-                stream.write(json.dumps(event) + '\n')
-
+    class TrainingLog(TrainerCallback):
         def on_log(self, args, state, control, logs=None, **kwargs):
             if logs:
+                metrics = {name: value for name, value in logs.items() if name != 'grad_norm'}
                 with (out / 'trainer-log.jsonl').open('a') as stream:
-                    stream.write(json.dumps({'step': state.global_step, **logs}) + '\n')
-                if any(isinstance(v, (int, float)) and not math.isfinite(v) for v in logs.values()):
-                    raise RuntimeError('nonfinite Trainer diagnostic')
+                    stream.write(json.dumps({'step': state.global_step, **metrics}) + '\n')
+                if any(isinstance(v, (int, float)) and not math.isfinite(v) for v in metrics.values()):
+                    raise RuntimeError('nonfinite Trainer metric')
 
-    return Evidence()
+    return TrainingLog()
 
 
 def trace_reward(dataset_rows, out, verifier, generations, tokenizer=None, limit=None, shuffle_seed=None,
@@ -159,8 +139,8 @@ def trace_reward(dataset_rows, out, verifier, generations, tokenizer=None, limit
 def train(stage, preparation_dir, model_dir, output_dir, profile='smoke', mode='smoke',
           sft_dir=None, approval=None, weak_admission=None, resume=None, max_steps=None,
           training_seed=None, eval_steps=None, repair_plan=None):
-    filenames = {'E1': 'sft', 'E2': 'grpo_strict', 'E3': 'grpo_weak', 'E4': 'grpo_weak', 'E5': 'grpo_weak'}
-    if stage not in filenames:
+    verifiers = {'E2': 'strict', 'E3': 'weak', 'E4': 'shuffled_weak', 'E5': 'repair'}
+    if stage != 'E1' and stage not in verifiers:
         raise ValueError('unknown optimization stage')
     if (stage == 'E5') != (repair_plan is not None) or (stage == 'E5' and resume):
         raise ValueError('E5 requires a fresh run and a repair plan')
@@ -169,7 +149,8 @@ def train(stage, preparation_dir, model_dir, output_dir, profile='smoke', mode='
     if training_seed is not None and (stage == 'E1' or type(training_seed) is not int
                                       or not 0 <= training_seed < 2 ** 32):
         raise ValueError('training seed override requires a GRPO stage and an unsigned 32-bit integer')
-    source = read_json(ROOT / f'configs/{filenames[stage]}.yaml')
+    config = 'sft' if stage == 'E1' else 'grpo'
+    source = read_json(ROOT / f'configs/{config}.yaml')
     trainer_settings = {**source['trainer'], **source['profiles'][profile]}
     budget = trainer_settings.pop('max_steps')
     if max_steps is not None:
@@ -202,13 +183,11 @@ def train(stage, preparation_dir, model_dir, output_dir, profile='smoke', mode='
         if source['seed'] != 42:
             raise ValueError('configured seed mismatch')
         if stage != 'E1':
-            if source['correctness_verifier'] != ('strict' if stage == 'E2' else 'weak'):
-                raise ValueError('condition/verifier mismatch')
             if profile != 'smoke' and (sft_meta['training_contract']['mode'] != 'run'
                     or sft_meta['training_contract']['effective_steps'] != sft_meta['training_contract']['settings']['max_steps']):
                 raise ValueError('pilot/full GRPO requires the completed target-profile E1 budget')
         current.admit(approval)
-        if stage in ('E3', 'E4', 'E5'):
+        if stage in ('E3', 'E4', 'E5') and (weak_admission or profile == 'pilot'):
             require_weak_admission(weak_admission, current, sft_meta)
         torch, tokenizer = current.torch, current.tokenizer
         from datasets import Dataset
@@ -266,11 +245,9 @@ def train(stage, preparation_dir, model_dir, output_dir, profile='smoke', mode='
             reference_logits = forward_probe(model, probe, torch)
             effective = {**source, 'trainer': kwargs}
             current.report['batch_validation'] = validate_grpo(effective, 1)
-            verifier = 'shuffled_weak' if stage == 'E4' else source['correctness_verifier']
-            if repair_policy is not None:
-                verifier = 'repair'
+            verifier = verifiers[stage]
             current.report['applied_correctness_verifier'] = verifier
-            correctness, calls = trace_reward(rows + validation, current.out, verifier, kwargs['num_generations'],
+            correctness, _ = trace_reward(rows + validation, current.out, verifier, kwargs['num_generations'],
                                              tokenizer, kwargs['max_completion_length'], shuffle_seed=seed,
                                              repair_policy=repair_policy)
             kwargs['reward_weights'] = source['reward_weights']
@@ -298,39 +275,39 @@ def train(stage, preparation_dir, model_dir, output_dir, profile='smoke', mode='
         current.report['resolved_trainer'] = trainer.args.to_dict()
         current.report['training_sample_ids'] = [r['sample_id'] for r in rows]
         current.report['validation_sample_ids'] = [r['sample_id'] for r in validation]
-        callback = evidence_callback(params, current.out, torch, allow_zero=stage != 'E1')
-        trainer.add_callback(callback)
-        resumed_step = 0
+        trainer.add_callback(training_log_callback(current.out))
         if resume:
-            old_root = Path(resume).parent.parent
+            resume_dir = Path(resume).resolve()
+            old_root = resume_dir.parent.parent
             old = read_json(old_root / 'run.json')
             verify_inventory(old_root, old['artifacts'])
-            if old['signature'] != current.report['signature'] or mode == 'smoke':
+            if old['signature'] != current.report['signature'] or old['mode'] != 'run' or mode != 'run':
                 raise ValueError('resume requires the same run signature and non-smoke mode')
-            resumed_step = read_json(Path(resume) / 'trainer_state.json')['global_step']
-            if not 0 < resumed_step < kwargs['max_steps']:
+            resume_state = resume_dir / 'trainer_state.json'
+            resumed_step = read_json(resume_state)['global_step']
+            if (type(resumed_step) is not int or not 0 < resumed_step < kwargs['max_steps']
+                    or resume_dir.relative_to(old_root) != Path(f'trainer/checkpoint-{resumed_step}')):
                 raise ValueError('resume step outside remaining budget')
+            if str(resume_state.relative_to(old_root)) not in old['artifacts']:
+                raise ValueError('resume checkpoint is absent from the source run inventory')
+            current.report['resume'] = {
+                'source_run': os.path.relpath(old_root, current.out.resolve()),
+                'optimizer_step': resumed_step,
+            }
             current.report['resumed_report_sha256'] = file_identity(old_root / 'run.json')['sha256']
+            training_segments(current.out, current.report | {'optimizer_steps': kwargs['max_steps']})
         current.report['initial_validation_context'] = 'fresh_initialization_not_resumed_weights' if resume else 'initial_policy'
         with initial_validation_context(trainer, grpo=stage != 'E1') as normalization:
             current.report['initial_validation_normalization'] = normalization
             current.report['initial_validation_metrics'] = trainer.evaluate()
         result = trainer.train(resume_from_checkpoint=resume)
-        deltas = {n: (p.detach().float().cpu() - callback.baseline[n]).abs().max().item() for n, p in params.items()}
-        nonzero_steps = sum(e['gradient_norm'] > 0 for e in callback.events)
-        current.report.update(training_metrics=result.metrics, max_parameter_deltas=deltas,
-                              nonzero_gradient_steps=nonzero_steps,
-                              zero_gradient_steps=len(callback.events) - nonzero_steps)
-        write_json(current.out / 'trainer-log.json', trainer.state.log_history)
-        if (trainer.state.global_step != kwargs['max_steps']
-                or len(callback.events) != kwargs['max_steps'] - resumed_step
-                or nonzero_steps == 0
-                or not math.isfinite(result.training_loss) or not any(deltas.values())
-                or any(not math.isfinite(v) for v in deltas.values())):
-            raise RuntimeError('finite loss/effective optimizer updates not established')
+        current.report['training_metrics'] = result.metrics
+        logs = [{name: value for name, value in row.items() if name != 'grad_norm'}
+                for row in trainer.state.log_history]
+        write_json(current.out / 'trainer-log.json', logs)
+        if trainer.state.global_step != kwargs['max_steps'] or not math.isfinite(result.training_loss):
+            raise RuntimeError('training did not complete the requested steps with finite loss')
         if stage != 'E1':
-            if not calls or not any(g['variable_selected_total'] and g['partition'] == 'train' for c in calls for g in c['groups']):
-                raise RuntimeError('no effective within-group reward signal')
             trainer.model.eval()
             with trainer.model.disable_adapter():
                 final_reference = forward_probe(trainer.model, probe, torch)

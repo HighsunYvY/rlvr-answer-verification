@@ -19,14 +19,17 @@ from verifierlab.audit import reconcile_rows
 from verifierlab.data import grpo_record, make_splits, parse_sample
 from verifierlab.evaluate import (aggregate_metrics, diagnose_final_answer, explicit_final_metrics,
                                  score_prediction)
-from verifierlab.experiment import Session, approve, fingerprint, inventory, verify_inventory
+from verifierlab.experiment import Session, approve, fingerprint, inventory, training_segments, verify_inventory
 from verifierlab.generate import completion_record, load_frozen, run, score_frozen
 from verifierlab.preflight import check_environment, main as preflight_main
+from verifierlab.report import METRICS, REPAIRS, correction_metrics, repair_budget_report
+from verifierlab.reproduce import CLOSEOUT_CONFIG, closeout_data_config
 from verifierlab.rewards import format_reward, strict_accuracy_reward, weak_accuracy_reward
 from verifierlab.rollouts import group_signal
 from verifierlab.sft import inspect_labels, tokenize_completion
 from verifierlab.snapshots import file_identity, freeze_data, prepare, validate_sources, verify_snapshot
 from verifierlab.training import compare_probe, forward_probe, initial_validation_context, trace_reward
+from verifierlab.training_audit import reward_batches
 from verifierlab.utils import load_config, validate_grpo
 from verifierlab.verifier import extract_final_answer, format_compliant, normalize_number, strict_verifier, weak_verifier
 
@@ -123,19 +126,18 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('usage:', result.stdout)
 
-    def test_paired_plan_profiles_and_output_isolation(self):
-        for stage in ('grpo_strict', 'grpo_weak'):
-            for profile in ('smoke', 'pilot', 'full'):
-                with self.subTest(stage=stage, profile=profile):
-                    result = self.run_module('cli', 'preview-config', '--config', f'configs/{stage}.yaml',
-                                             '--profile', profile)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    plan = json.loads(result.stdout)
-                    self.assertFalse(plan['execution_available'])
-                    self.assertEqual(plan['mode'], 'plan_only')
-                    self.assertEqual(plan['config']['trainer']['output_dir'],
-                                     f'outputs/{stage}/{profile}/RUN_ID')
-                    self.assertEqual(plan['batch_check']['generation_completion_batch'], 8)
+    def test_grpo_plan_profiles_and_output_isolation(self):
+        for profile in ('smoke', 'pilot', 'full'):
+            with self.subTest(profile=profile):
+                result = self.run_module('cli', 'preview-config', '--config', 'configs/grpo.yaml',
+                                         '--profile', profile)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertFalse(plan['execution_available'])
+                self.assertEqual(plan['mode'], 'plan_only')
+                self.assertEqual(plan['config']['trainer']['output_dir'],
+                                 f'outputs/grpo/{profile}/RUN_ID')
+                self.assertEqual(plan['batch_check']['generation_completion_batch'], 8)
 
     def test_preview_and_diagnostics(self):
         for config in ('sft', 'evaluation'):
@@ -193,27 +195,90 @@ class CliTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
-    def test_paired_controls_and_profiles(self):
-        strict = load_config(ROOT / 'configs/grpo_strict.yaml')
-        weak = load_config(ROOT / 'configs/grpo_weak.yaml')
-        strict.pop('stage')
-        weak.pop('stage')
-        strict.pop('correctness_verifier')
-        weak.pop('correctness_verifier')
-        self.assertEqual(strict, weak)
-        for profile in strict['profiles'].values():
-            config = copy.deepcopy(strict)
-            config['trainer'].update(profile)
+    def test_closeout_combines_both_training_exclusion_sources(self):
+        plan = load_config(CLOSEOUT_CONFIG)
+        panel = load_config(ROOT / plan['probe_panel'])
+        ids = set(plan['excluded_train_ids']) | set(panel['screening']['excluded_before_generation'])
+        config = closeout_data_config(plan)
+        self.assertEqual(config['excluded_train_indices'], sorted(int(q.split(':')[1]) for q in ids))
+
+    def test_shared_grpo_profiles(self):
+        grpo = load_config(ROOT / 'configs/grpo.yaml')
+        for profile in grpo['profiles'].values():
+            config = {**grpo, 'trainer': {**grpo['trainer'], **profile}}
             self.assertEqual(validate_grpo(config)['prompts_per_generation_batch'], 2)
 
     def test_invalid_batches(self):
-        c = load_config(ROOT / 'configs/grpo_strict.yaml')
+        c = load_config(ROOT / 'configs/grpo.yaml')
         c['trainer']['num_generations'] = 3
         with self.assertRaises(ValueError):
             validate_grpo(c)
         c['trainer']['num_generations'] = 1
         with self.assertRaises(ValueError):
             validate_grpo(c)
+
+
+class CloseoutEvidenceTests(unittest.TestCase):
+    def test_resume_audits_only_the_active_prefix_and_suffix(self):
+        def write_rewards(directory, steps):
+            for name in ('reward-inputs', 'reward-groups', 'reward-rollouts'):
+                lines = []
+                for call, step in enumerate(steps):
+                    block = {'call': call, 'optimizer_step': step}
+                    if name == 'reward-inputs':
+                        block.update({field: [None] * 4 for field in (
+                            'sample_id', 'partition', 'prompts', 'completions', 'ground_truth',
+                            'completion_ids',
+                        )})
+                    elif name == 'reward-groups':
+                        block['groups'] = [{'partition': 'train'}]
+                    lines.extend([block] if name != 'reward-rollouts' else [{}] * 4)
+                (directory / f'{name}.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in lines))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent, final = (Path(temporary) / name for name in ('interrupted', 'completed'))
+            state = parent / 'trainer/checkpoint-2/trainer_state.json'
+            state.parent.mkdir(parents=True)
+            state.write_text(json.dumps({'global_step': 2}))
+            final.mkdir()
+            write_rewards(parent, [0, 1, 2])
+            write_rewards(final, [2, 3])
+            base = {'signature': 'same', 'mode': 'run', 'stage': 'E4'}
+            (parent / 'run.json').write_text(json.dumps(base | {'artifacts': inventory(parent)}))
+            result = base | {'optimizer_steps': 4, 'artifacts': inventory(final),
+                             'resume': {'source_run': '../interrupted', 'optimizer_step': 2},
+                             'resumed_report_sha256': file_identity(parent / 'run.json')['sha256']}
+            steps = [item[1] for path, record, start, end in training_segments(final, result)
+                     for item in reward_batches(path, record, 4, start, end, checkpoint_prefix=end < 4)]
+            self.assertEqual(steps, [0, 1, 2, 3])
+
+    def test_full_training_needs_no_short_run_admission(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = Session(Path(temporary) / 'new', 'E2', 'full', 'run', '.', '.')
+            run.admit(None)
+            self.assertNotIn('admission_sha256', run.report)
+
+    def test_wrong_award_correction_rate_uses_recognized_weak_false_awards(self):
+        counts = {'explicit_final_wrong': 10, 'weak_rewarded_wrong': 4,
+                  'applied_rewarded_wrong': 3, 'weak_wrong_awards_withdrawn': 2}
+        result = correction_metrics(counts)
+        self.assertEqual(result['weak_wrong_award_rate_given_wrong'], 0.4)
+        self.assertEqual(result['applied_wrong_award_rate_given_wrong'], 0.3)
+        self.assertEqual(result['false_award_correction_rate'], 0.5)
+
+    def test_budget_comparison_excludes_zero_and_unmatched_withdrawals(self):
+        left, right = REPAIRS[:2]
+        seeds = (42, 43, 44)
+        def audited(counts):
+            return {seed: {'windows': [{'optimizer_updates': [1, 25], 'withdrawn_awards': count}]}
+                    for seed, count in zip(seeds, counts, strict=True)}
+        audits = {left: audited([2, 2, 0]), right: audited([2, 1, 0])}
+        evaluations = {arm: {seed: {'test:1': dict.fromkeys(METRICS, 0.0)} for seed in seeds}
+                       for arm in (left, right)}
+        result = repair_budget_report(audits, evaluations, seeds)
+        self.assertEqual(result['matched_nonzero_seeds'], [42])
+        self.assertEqual(result['by_seed'][43]['status'], 'mismatch')
+        self.assertEqual(result['by_seed'][44]['status'], 'no_withdrawals')
 
 
 def raw(prefix, n):

@@ -35,7 +35,6 @@
     "loss_type": "grpo",
     "scale_rewards": "group"
   },
-  "stage": "grpo_weak",
   "profiles": {
     "smoke": {
       "max_steps": 2,
@@ -50,10 +49,9 @@
       "max_completion_length": 512
     }
   },
-  "initial_checkpoint": null,
-  "correctness_verifier": "weak",
   "reward_weights": [
     0.2,
     1.0
-  ]
+  ],
+  "stage": "grpo"
 }

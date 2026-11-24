@@ -1,48 +1,16 @@
 # 开发与验证
 
-## 开发方式
+本地负责代码阅读、静态检查和审阅，模型与实验分析在 Ubuntu + CUDA 主机运行。服务器复用固定依赖和缓存，使用确认过的 Git 提交，运行产物放在持久数据盘。[环境依赖](requirements/README.md) · [实验手册](docs/experiment.md)
 
-在 macOS 上开发、离线测试和审阅代码。GPU 实验统一在 Ubuntu + CUDA 上运行，执行端为实验室服务器或租用实例。完成本地检查并确认推送结果后，将已提交的版本和运行命令交给用户在服务器上执行。本地代码改动可以先完成，GPU 检查在收到实际运行证据前标记为待验证。执行端通过 Git 同步已提交版本，快速前进拉取前先检查工作区，并复用现有的独立环境。保留服务器上的已有修改，开发集中在本地仓库，依赖安装按环境变更的实际需要进行。
+## 修改实验
 
-每次改动聚焦一个完整的功能或工程目标。清理过时的入口和重复的文档，兼容入口应对应项目实际支持的功能。公开文档应明确区分已实现的功能、拟议方案和实测结果。
+- [configs/](configs/) 中，`sources*.json`、`data.yaml`、`sft.yaml`、`grpo.yaml` 和 `evaluation.yaml` 定义共用的模型、数据、训练与评测设置。E2–E5 共用一份 GRPO 配置，由训练阶段选择奖励回调。`gsm8k_test_audit.json` 和 `weak_audit.json` 分别定义测试题排除名单和宽松奖励审计阈值。
+- 实验专用配置与通用配置同层。正式分片合并收尾配置中的训练题排除项和随机题池的筛查排除项。随机题池按原始抽中顺序保留通过筛查的题。`repair-*.json` 也保存历史在线实验的题目、配额和末答复核记录。[正式复跑配置](configs/closeout.json) · [随机抽样与筛查](configs/repair-random-panel.json) · [历史 E5 配置](configs/repair-e5-online.json)
+- 调整训练时，核对 E1 初始化、LoRA 配置、数据分片、步数、生成设置和实际奖励回调。改验证器时，检查训练和离线评分是否共用同一规则。实验步骤和 CLI 参数由[复现计划](src/verifierlab/reproduce.py)统一维护。
+- 使用冻结样本 ID 配对分析，核对限额策略的实际撤奖数与窗口。续训时保留原运行目录、checkpoint 和 `run.json`，审计按实际载入的步数接续账本。整理报告时保留测试回答、训练账本和检查点的对应关系。不同执行提交产生的结果应附各自的运行记录，包括中断、方向相反或未达到配额的结果。[续训与报告说明](docs/experiment.md#复现当前实验)
 
-## 修改实验代码和配置
+## 检查与提交
 
-- 通用模型、训练和评测设置放在 [configs/](configs/)，一个研究对照专用的题目 ID、筛查决策、预算和种子放在对应的实验配置中。当前错奖研究的配置和运行顺序见 [configs/gsm8k-1.5b-reward-repair/](configs/gsm8k-1.5b-reward-repair/) 和[实验手册](docs/experiment.md#复现当前实验)。
-- 增加或调整对照时，同步核对[复现计划](src/verifierlab/reproduce.py)与实际 CLI 参数。审阅时核对模型和 E1 检查点、冻结分片、训练与生成种子、步数和评测口径。对于 E5，逐种子核对每个窗口实际撤回的奖励数量，并报告预算未匹配的运行。
-- 归档分析保留输入和指标定义。自动判定与归档人工判定分别记录；在线训练效果、固定回答上的优势分析和局部梯度测量分别说明。保留方向相反或无明确效果的结果。
+先查 `git status --short`、`git diff --check`、Python 语法、配置和文档链接。需运行测试时先取得授权，优先使用现有的唯一测试文件 [test_verifierlab.py](tests/test_verifierlab.py)。GPU 复跑按实验手册执行完整分片和步数。
 
-## 检查
-
-GitHub Actions 工作流禁止新增和运行。运行验证须经用户明确授权。获得授权前，仅做静态语法检查、配置检查和差异审阅。配置审阅覆盖 `configs/` 的子目录，文档审阅核对相对链接、示例参数与对应版本的 CLI。获得授权后，可在仓库根目录执行以下离线检查。这组命令可在无第三方依赖的环境中执行。
-
-```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
-python3 -m compileall -q src tests
-git diff --check
-```
-
-在依赖版本已锁定的目标环境中，执行适用的检查。
-
-```bash
-.venv/bin/python -m pytest -q
-.venv/bin/ruff check .
-uv pip check --python .venv/bin/python
-PYTHONPATH=src .venv/bin/python -m verifierlab.preflight --check-trainer-api
-```
-
-用测试验证实际行为。改动涉及 GPU 行为时，按授权范围执行相应的 GPU 检查。配置和 API 检查只验证各自的范围，模型和训练流程的 smoke 检查单独执行。汇报缺失的工具以及尚未验证的行为。安装和升级依赖须纳入已授权的环境准备范围。
-
-## 提交与部署
-
-1. 检查工作区状态和差异，保留无关的已有修改。
-2. 执行适用且已获授权的测试，检查文档链接、配置和产物的忽略规则。
-3. 按准确路径暂存文件，检查 `git diff --cached`、`git diff --cached --check` 和暂存文件清单。本地指导材料和原始实验产物留在本地。
-4. 提交和推送分别取得明确授权。用 `type(scope): outcome` 格式提交已审阅的改动。推送后用 `git ls-remote origin refs/heads/<branch>` 查询远程分支，并与本地 `HEAD` 比对。
-5. 在执行端确认工作区干净，以 `--ff-only` 拉取并确认提交 SHA 一致，再执行适用检查。各次部署之间保留运行环境和实验产物。
-
-禁止修订已发布的提交、强制推送或重写历史。完成实验需要相应的运行证据。普通的文件删除只影响新版本，历史提交仍保留旧文件。
-
-## 实验溯源
-
-实验使用已提交的可运行版本。每次运行记录代码、配置、依赖锁和数据 manifest 的哈希，模型、tokenizer 和 checkpoint 的版本，随机种子、硬件和运行环境、指标以及原始产物路径。大型产物存放在 Git 仓库之外，仓库仅收录已审阅的小型结果摘要和图表。失败记录也应保留。执行 pilot 或 full 前，须取得与实际模型、配置和环境匹配的真实 GPU smoke 证据，各训练阶段分别验证。
+暂存明确的变更范围，复查暂存差异和忽略规则。提交与推送分别按授权执行，推送后核对远端和本地提交一致。模型、数据、原始输出、凭据及本地指导材料不纳入仓库。协作约定见 [AGENTS.md](AGENTS.md)。

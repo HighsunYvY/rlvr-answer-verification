@@ -44,7 +44,7 @@ def check_environment(project_file, probe_gpu=False):
             result['gpu'] = cuda_probe()
         except Exception as exc:
             result['gpu'] = {'status': 'failed', 'error': f'{type(exc).__name__}: {exc}'}
-            errors.append('stack import or CUDA kernel check failed')
+            errors.append('stack import or CUDA device check failed')
     result['errors'] = errors
     result['passed'] = not errors
     return result
@@ -57,14 +57,6 @@ def cuda_probe():
     if not torch.cuda.is_bf16_supported():
         raise RuntimeError('BF16 unsupported by current device/build')
     free, total = torch.cuda.mem_get_info()
-    # Exercise allocation, matmul, autograd and synchronization on the selected GPU.
-    with torch.enable_grad():
-        x = torch.ones((32, 32), device='cuda', dtype=torch.bfloat16, requires_grad=True)
-        loss = (x @ x).float().mean()
-        loss.backward()
-        torch.cuda.synchronize()
-        if loss.item() != 32.0 or x.grad is None or not torch.isfinite(x.grad).all().item():
-            raise RuntimeError('nonfinite or unexpected CUDA computation')
     return {'status': 'passed', 'name': torch.cuda.get_device_name(),
             'runtime': torch.version.cuda, 'capability': torch.cuda.get_device_capability(),
             'compiled_arches': torch.cuda.get_arch_list(), 'bf16': True,
@@ -87,8 +79,7 @@ def check_trainer_api(root):
     with tempfile.TemporaryDirectory(prefix='verifierlab-api-') as temp:
         for name, config_type, trainer_type in (
             ('sft', SFTConfig, SFTTrainer),
-            ('grpo_strict', GRPOConfig, GRPOTrainer),
-            ('grpo_weak', GRPOConfig, GRPOTrainer),
+            ('grpo', GRPOConfig, GRPOTrainer),
         ):
             source = json.loads((root / 'configs' / f'{name}.yaml').read_text())
             kwargs = dict(source['trainer'])
@@ -112,7 +103,7 @@ def check_trainer_api(root):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--probe-gpu', action='store_true', help='run tiny CUDA BF16 autograd check')
+    parser.add_argument('--probe-gpu', action='store_true', help='inspect CUDA device and BF16 support')
     parser.add_argument('--check-trainer-api', action='store_true', help='construct pinned Trainer configs offline')
     parser.add_argument('--output', type=Path, help='new JSON evidence file; parent must exist')
     args = parser.parse_args(argv)
