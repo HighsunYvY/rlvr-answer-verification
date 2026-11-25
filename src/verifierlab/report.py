@@ -14,6 +14,7 @@ from .analysis import diagnose_scored_row
 from .experiment import ROOT, file_identity, prepared_inputs, read_json, verify_inventory, write_json
 from .reproduce import CLOSEOUT_CONFIG, REPAIR_POLICIES, closeout_data_config
 STAGES = ("E1", "E2", "E3", "E4")
+SHARED_BASELINES = ("E0", "E1")
 CONTRASTS = (("E1", "E2"), ("E1", "E3"), ("E2", "E3"), ("E3", "E4"))
 REPAIRS = tuple(f"E5-{policy}" for policy in REPAIR_POLICIES)
 REPAIR_CONTRASTS = tuple(("E3", arm) for arm in REPAIRS)
@@ -64,18 +65,26 @@ def read_completed_training(path, stage, seed, revision, manifest):
     return report, logs
 
 
-def read_evaluation(path, stage, training, expected, settings):
+def read_evaluation(path, stage, reference, expected, settings):
+    """Check trained policies against their training run and E0 against the E1 evaluation."""
     report = read_json(path / "run.json")
     generation = report["settings"]["generation"]
     if (
         report["status"] != "passed" or report["mode"] != "run"
         or report["stage"] != stage + "_eval" or report["settings"]["split"] != "test"
         or report["settings"] != settings or generation["num_return_sequences"] != 4
-        or report["manifest_sha256"] != training["manifest_sha256"]
-        or report["code"] != training["code"]
-        or report["policy_identity"] != training["checkpoint"] or not report["model_generation_validated"]
+        or report["manifest_sha256"] != reference["manifest_sha256"]
+        or not report["model_generation_validated"]
         or report["n"] != len(expected) * 4
     ):
+        raise ValueError(f"evaluation does not match the frozen test: {path}")
+    if stage == "E0":
+        matching_fields = ("sources", "model_files", "preparation_sha256", "template_sha256",
+                           "resolved_generation", "profile")
+        if (report["policy_identity"] is not None or report["code"]["dirty"]
+                or any(report[key] != reference[key] for key in matching_fields)):
+            raise ValueError(f"E0 must use the original weights and the E1 evaluation settings: {path}")
+    elif report["code"] != reference["code"] or report["policy_identity"] != reference["checkpoint"]:
         raise ValueError(f"evaluation does not match the completed checkpoint: {path}")
     verify_inventory(path, {"scored.jsonl": report["artifacts"]["scored.jsonl"]})
     by_question = {}
@@ -102,7 +111,7 @@ def read_evaluation(path, stage, training, expected, settings):
             by_question[qid] = {name: mean(v) for name, v in values.items()}
         if next(stream, None) is not None:
             raise ValueError(f"unexpected additional responses: {path}")
-    return by_question
+    return report, by_question
 
 
 def contrast(left, right, seeds):
@@ -233,8 +242,15 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
     e1 = read_json(work / "e1-train/run.json")
     revision = e1["code"]["commit"]
     manifest = prep["split_manifest_sha256"]
-    settings = read_json(work / "e1-test/run.json")["settings"]
+    e1_evaluation = read_json(work / "e1-test/run.json")
+    settings = e1_evaluation["settings"]
     histories, training, evaluations, e4_support = {}, {}, {}, {}
+    e0_evaluation = None
+    if (work / "e0-test").exists():
+        e0_evaluation, e0_questions = read_evaluation(
+            work / "e0-test", "E0", e1_evaluation, splits["test"], settings
+        )
+        evaluations["E0"] = {seed: e0_questions for seed in seed_plan}
     policies = {}
     repair_audits = {arm: {} for arm in REPAIRS}
     for condition in conditions:
@@ -271,7 +287,7 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
                     or repair["validation_ids"] != [row["sample_id"] for row in splits["validation"]]
                 ):
                     raise ValueError(f"unexpected repair training plan in {label}")
-            observed[seed] = read_evaluation(
+            _, observed[seed] = read_evaluation(
                 work / f"{label}-test", stage, run, splits["test"], settings
             )
             training[label] = {
@@ -302,12 +318,15 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
                                   if stage == "E1" else observed)
 
     pairs = CONTRASTS if baseline_only else (*CONTRASTS, *REPAIR_CONTRASTS)
-    contrasts = {f"{a}->{b}": contrast(evaluations[a], evaluations[b], seed_plan) for a, b in pairs}
+    contrasts = {}
+    if e0_evaluation is not None:
+        contrasts["E0->E1"] = contrast(evaluations["E0"], evaluations["E1"], seed_plan[:1])
+    contrasts.update({f"{a}->{b}": contrast(evaluations[a], evaluations[b], seed_plan) for a, b in pairs})
     budget = None if baseline_only else repair_budget_report(repair_audits, evaluations, seed_plan)
     question_rows, curve_rows = [], []
     for stage, by_seed in evaluations.items():
         for seed, rows in by_seed.items():
-            if stage == "E1" and seed != seed_plan[0]:
+            if stage in SHARED_BASELINES and seed != seed_plan[0]:
                 continue
             question_rows.extend({"stage": stage, "seed": seed, "question": q, **values}
                                  for q, values in rows.items())
@@ -317,15 +336,17 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
                            **{key: row[key] for key in columns if key in row}}
                           for row in entries if "step" in row)
     evaluation = {
-        stage: {("shared_e1" if stage == "E1" else seed):
+        stage: {(f"shared_{stage.lower()}" if stage in SHARED_BASELINES else seed):
                 evaluation_metrics(rows)
-                for seed, rows in by_seed.items() if stage != "E1" or seed == seed_plan[0]}
+                for seed, rows in by_seed.items() if stage not in SHARED_BASELINES or seed == seed_plan[0]}
         for stage, by_seed in evaluations.items()
     }
     result = {"commit": revision, "questions": len(splits["test"]), "samples_per_question": 4,
               "seeds": seed_plan, "training": training, "evaluation": evaluation, "contrasts": contrasts,
               "e4_support_by_training_seed": e4_support, "repair_budget": budget,
-              "interval_scope": "Paired question bootstrap conditional on the trained checkpoints."}
+              "interval_scope": "Paired question bootstrap conditional on the evaluated model weights."}
+    if e0_evaluation is not None:
+        result["e0_execution_commit"] = e0_evaluation["code"]["commit"]
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent) as temp:
         staging = Path(temp) / "report"
@@ -346,7 +367,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("work-dir", "preparation-dir", "output-dir"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--baseline-only", action="store_true", help="export the E1–E4 report before E5 completes")
+    parser.add_argument("--baseline-only", action="store_true", help="export the E0–E4 report before E5 completes")
     parser.add_argument("--no-plots", action="store_true", help="export JSON and CSV without Matplotlib")
     result = build_report(**vars(parser.parse_args()))
     print(json.dumps(result, ensure_ascii=False, indent=2))

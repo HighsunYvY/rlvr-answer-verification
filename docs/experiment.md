@@ -28,17 +28,34 @@ mkdir -p "$RUN_ROOT"
 | 顺序 | 执行内容 | 审阅依据 |
 | --- | --- | --- |
 | 1 | 生成数据配置，从固定 Hub 快照构建四个分片。 | 测试分片保持冻结。SFT、GRPO、开发集排除收尾配置和随机题池筛查中合计 31 道有疑问的训练题。 |
-| 2 | 从原始 1.5B 权重做 100 步 SFT，评估冻结测试集。 | `masks.json` 记录只对回答计损，保存和重载 adapter 后核对输出。 |
-| 3 | 对种子 42、43、44 顺序运行 E2、E3、E4，每个 300 个更新步。 | 同一个 E1，三个条件的输入池、种子、优化配置、生成参数和格式奖励匹配。 |
-| 4 | 每个检查点在同一批 200 道测试题上各采样四条，审核训练、E4 可移动奖励及错答来源。 | 检查优化步数、训练奖励账本、adapter 重载和逐条输出；三个种子的差值单独保留。 |
+| 2 | 直接评估原始 1.5B Instruct 权重，记为 E0。 | 同一批 200 道冻结测试题，每题生成四条。 |
+| 3 | 从原始 1.5B 权重做 100 步 SFT，评估冻结测试集，记为 E1。 | `masks.json` 记录只对回答计损，保存和重载 adapter 后核对输出。 |
+| 4 | 对种子 42、43、44 顺序运行 E2、E3、E4，每个 300 个更新步。 | 同一个 E1，三个条件的输入池、种子、优化配置、生成参数和格式奖励匹配。每个检查点都评估和审计。 |
 | 5 | 每个种子在完整 GRPO 池上跑 E5 的全错组撤奖、混合组撤奖和末答优先，各 300 步。 | 混合组以同种子全错组每窗实际撤奖数为上限，核对实际达成情况。每个条件在同一冻结测试集评估。 |
-| 6 | 用 `verifierlab.report` 导出统计和图表。 | E1–E4 的完整结果先导出到 `baseline-report/`。E5 完成后汇总全部新训练和测试结果。 |
+| 6 | 用 `verifierlab.report` 导出统计和图表。 | E0–E4 的完整结果先导出到 `baseline-report/`。E5 完成后汇总全部训练和测试结果。 |
 
 正式命令直接使用完整数据和指定步数。每个训练结束后检查 `run.json`，再读取对应训练账本和测试结果。
 
 相同训练预算下，单卡串行运行。若中断，先看该阶段的 `run.json`、标准输出和可恢复 checkpoint。E1–E4 使用匹配签名且留有 `run.json` 的 checkpoint 续训。把中断目录保留在原计划目录旁，将续训输出写入计划中的训练路径。GRPO 审计按 checkpoint 边界合并有效优化步，已经回滚的步骤留在原目录。等窗口限额的 E5 需要从头运行。算力估算以旧运行的训练、验证和采样耗时为依据，新机器以首个完整阶段为准。
 
 绘图失败后可以重试相同的报告路径，也可加 `--no-plots` 导出 JSON 和 CSV。
+
+### 在已有运行中补测 E0
+
+把 `RUN_ROOT` 指向已完成的正式运行目录，复用其中的 `preparation/` 和当时的原始权重。执行评估时省略 checkpoint 和 SFT 参数，使用 `--sampled-test` 复用 E1 的采样设置。
+
+```bash
+"$PY" -m verifierlab.runner evaluate --profile full --mode run \
+  --preparation-dir "$RUN_ROOT/preparation" --model-dir "$MODEL" \
+  --split test --sampled-test --output-dir "$RUN_ROOT/e0-test"
+"$PY" -m verifierlab.runner audit-answers --profile full --split test \
+  --preparation-dir "$RUN_ROOT/preparation" --generations-per-question 4 \
+  --predictions "$RUN_ROOT/e0-test/scored.jsonl" --output-dir "$RUN_ROOT/e0-test-audit"
+"$PY" -m verifierlab.report --work-dir "$RUN_ROOT" \
+  --preparation-dir "$RUN_ROOT/preparation" --output-dir "$RUN_ROOT/report-with-e0"
+```
+
+汇总会核对 E0 与 E1 的模型快照、冻结题、聊天模板和实际解码设置，追加 `E0->E1` 配对统计，并保存 E0 的执行提交。
 
 ## 阅读产物
 
@@ -59,4 +76,4 @@ SFT 的 loss 是回答 token 的交叉熵。GRPO 的 loss 由按组计算的优�
 
 ## 复核历史对照
 
-可将 `preview closeout` 换为 `preview baselines` 查看原始 1.5B 单种子顺序；换为 `preview probes`、`preview online` 或 `preview offline` 查看历史 E5 及固定回答研究步骤。旧 E5 依赖旧 E1 和原始训练题集。[历史 0.5B 单卡对照](results/single-gpu-baseline.md)保留其执行提交与结果。统一入口 `verifierlab.runner evaluate` 支持直接评估基础模型（E0）；现有流程用同一模型和数据配置与 E1 对照。
+可将 `preview closeout` 换为 `preview baselines` 查看 1.5B 单种子基线顺序，也可换为 `preview probes`、`preview online` 或 `preview offline` 查看历史 E5 及固定回答研究步骤。旧 E5 依赖旧 E1 和原始训练题集。[历史 0.5B 单卡对照](results/single-gpu-baseline.md)保留其执行提交与结果。

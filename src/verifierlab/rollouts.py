@@ -35,7 +35,8 @@ def run_rollouts(preparation_dir, model_dir, output_dir, profile='smoke', mode='
                  checkpoint_dir=None, sft_dir=None, split='test', approval=None, weak_audit=False,
                  sampled_validation=False, sampled_test=False, repair_panel=None):
     policy = checkpoint(checkpoint_dir) if checkpoint_dir else None
-    stage = 'weak_audit' if weak_audit else (policy['stage'] if policy else 'E0') + '_eval'
+    policy_stage = policy['stage'] if policy else 'E0'
+    stage = 'weak_audit' if weak_audit else policy_stage + '_eval'
     if repair_panel is not None:
         if (not policy or policy['stage'] != 'E1' or split != 'grpo'
                 or weak_audit or sampled_validation or sampled_test):
@@ -52,9 +53,12 @@ def run_rollouts(preparation_dir, model_dir, output_dir, profile='smoke', mode='
         raise ValueError('weak audit requires E1 and validation only')
     if sampled_validation or sampled_test:
         expected_split = 'test' if sampled_test else 'validation'
+        allowed_stages = ('E1', 'E2', 'E3', 'E4', 'E5')
+        if sampled_test:
+            allowed_stages += ('E0',)
         if (sampled_validation and sampled_test or split != expected_split
-                or not policy or policy['stage'] not in ('E1', 'E2', 'E3', 'E4', 'E5')):
-            raise ValueError(f'sampled evaluation requires a trained checkpoint and the {expected_split} split')
+                or policy_stage not in allowed_stages):
+            raise ValueError(f'incompatible stage or split for sampled {expected_split} evaluation')
     grouped = weak_audit or sampled_validation or sampled_test or repair_panel is not None
     decode = read_json(ROOT / 'configs/evaluation.yaml')['generation'].copy()
     prompt_limit = None

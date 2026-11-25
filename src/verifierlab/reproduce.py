@@ -125,6 +125,8 @@ class CommandPlan:
         data_args = ['--data-config', data_config] if data_config else []
         self.command('snapshots', '--sources', 'configs/sources-1.5b.json', *data_args,
                      '--profile', 'full', '--output-dir', self.prep)
+        self.run('e0-test', 'evaluate', '--split', 'test', '--sampled-test')
+        self.audit_test('e0-test', 'test')
         self.run('e1-train', 'train', '--stage', 'E1', '--eval-steps', sft_eval_steps)
         self.run('e1-test', 'evaluate', '--split', 'test', '--sampled-test', '--checkpoint-dir', e1)
         self.audit_test('e1-test', 'test')

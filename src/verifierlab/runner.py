@@ -46,7 +46,7 @@ def main():
                 sampling.add_argument('--sampled-validation', action='store_true',
                                       help='sample groups on the frozen validation split')
                 sampling.add_argument('--sampled-test', action='store_true',
-                                      help='sample groups on the frozen test split')
+                                      help='sample groups on the frozen test split; omit the checkpoint for E0')
     for name in ('admit', 'admit-weak'):
         cmd = sub.add_parser(name)
         cmd.add_argument('--run-dir', required=True)

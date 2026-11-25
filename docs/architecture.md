@@ -9,7 +9,7 @@
 | 复现计划 | [reproduce.py](../src/verifierlab/reproduce.py)、[正式复跑配置](../configs/closeout.json)、[历史 E5 配置](../configs/repair-e5-online.json) | 冻结复跑配置并打印训练和分析顺序。历史 E5 依据实际撤奖账本匹配预算。 |
 | 准备 SFT | [sft.py](../src/verifierlab/sft.py)、[training.py](../src/verifierlab/training.py) | 将提示词和示范转换成 token 与回答掩码，核查 collator 实际生成的 labels，再交给 TRL。 |
 | 训练 GRPO | [grpo.yaml](../configs/grpo.yaml)、[training.py](../src/verifierlab/training.py)、[rewards.py](../src/verifierlab/rewards.py)、[repair_policy.py](../src/verifierlab/repair_policy.py) | 共享优化与采样参数，按阶段选择奖励规则。合并 E1 后注入新 adapter，奖励回调核对组内顺序和 gold，记录分项奖励与 E4 重分配或 E5 干预。 |
-| 生成与评分 | [rollouts.py](../src/verifierlab/rollouts.py)、[generate.py](../src/verifierlab/generate.py)、[evaluate.py](../src/verifierlab/evaluate.py) | 从同一冻结输入读取提示词，生成并切出新 token，按样本 ID 关联 gold，输出逐条判定和汇总指标。E1 审计使用分组采样。 |
+| 生成与评分 | [rollouts.py](../src/verifierlab/rollouts.py)、[generate.py](../src/verifierlab/generate.py)、[evaluate.py](../src/verifierlab/evaluate.py) | 从同一冻结输入读取提示词，生成并切出新 token，按样本 ID 关联 gold，输出逐条判定和汇总指标。正式测试中 E0 和各训练检查点共用四条回答的采样路径。 |
 | 定义判定 | [verifier.py](../src/verifierlab/verifier.py) | 共用数值归一化，分别执行末答标签选择、全文数值候选选择和格式判定。训练回调与离线评分复用这一实现。 |
 | 分析与旧产物审计 | [analysis.py](../src/verifierlab/analysis.py)、[audit.py](../src/verifierlab/audit.py) | 配对分析校验冻结测试 ID、gold、解码参数、E1 谱系和 E2/E3 控制变量。旧版 E0 审计从 token 重新解码、评分并校验产物一致性。 |
 | 错奖研究分析 | [training_audit.py](../src/verifierlab/training_audit.py)、[attribution.py](../src/verifierlab/attribution.py)、[shuffle_audit.py](../src/verifierlab/shuffle_audit.py) | 核对实际奖励、回放 E4 可移动奖励，按题定位测试回答的错奖。 |
