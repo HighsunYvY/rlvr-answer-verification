@@ -1,0 +1,11 @@
+{
+  "changed_primary": false,
+  "pre_generation": true,
+  "comparators": [
+    "Full-text weak vs identical whole-number matcher on last nonempty output line, retaining identical format bonus.",
+    "Unmodified Math-Verify 0.9.0 plus the same format bonus; all candidate responses where the four rules have different selection probabilities are read independently without gold.",
+    "At a one-of-two-questions audit budget for each matched pair, compare pre-sampling flag against a uniform random choice and a post-generation reference-free choice by disagreement among the four terminal tag values. Count discordant valid pairs of answers out of six, treat two missing or one missing as non-informative, and randomize exact ties. Report parsing coverage separately."
+  ],
+  "failure_analysis": "Display all-right, all-wrong, mixed, unresolved and win changes by observed number of correct candidates. A difference in mixed-group incidence alone can generate a marginal effect. Match on pair, not individual answers; present identification bounds separately from sampling uncertainty. Any natural prevalence estimate comes from original representative pools, not the deliberately balanced matched sample.",
+  "interpretation": "Primary quantitative target is gain per flagged group minus gain per matched control. At fixed budget one group per pair, the incremental yield of auditing the flagged group instead of one chosen randomly, expressed over all groups offered, equals one quarter of that contrast. A positive point estimate with a paired interval including zero is reported as inconclusive. Check sensitivity to removing a gold value and prevalence of mixed groups before any mechanism claim. No follow-up training decision is automated."
+}

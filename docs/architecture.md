@@ -14,6 +14,8 @@
 | 分析与旧产物审计 | [analysis.py](../src/verifierlab/analysis.py)、[audit.py](../src/verifierlab/audit.py) | 配对分析校验冻结测试 ID、gold、解码参数、E1 谱系和 E2/E3 控制变量。旧版 E0 审计从 token 重新解码、评分并校验产物一致性。 |
 | 错奖研究分析 | [training_audit.py](../src/verifierlab/training_audit.py)、[attribution.py](../src/verifierlab/attribution.py)、[shuffle_audit.py](../src/verifierlab/shuffle_audit.py) | 核对实际奖励、回放 E4 可移动奖励，按题定位测试回答的错奖。 |
 | 正式复跑报告 | [report.py](../src/verifierlab/report.py) | 校验训练与评估身份，汇总逐题正确率、错奖率、纠错率、等预算结果及曲线。 |
+| 固定候选答案复算 | [candidate_audit.py](../src/verifierlab/candidate_audit.py) | 从归档的四个候选分数和独立末答判读，重算匹配题对的选择差异，以及自然题上等额审计后的选择正确率。匹配题的生成前标记复用全文数值比较实现。 |
+| 后续研究的原分析流程 | [research/](../research/README.md) | 保存两轮后续工作的生成、判分、盲读、仲裁和统计步骤，覆盖独立读法对照、成对抽题及自然分布审计。 |
 | 环境与本地辅助 | [preflight.py](../src/verifierlab/preflight.py)、[cli.py](../src/verifierlab/cli.py)、[utils.py](../src/verifierlab/utils.py) | 环境模块检查固定依赖和可选 BF16 CUDA 运算。本地工具处理 JSONL、预览配置和校验批次结构。 |
 
 ## 训练与 checkpoint

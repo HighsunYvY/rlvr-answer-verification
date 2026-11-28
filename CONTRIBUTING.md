@@ -11,6 +11,8 @@
 
 ## 检查与提交
 
+正式训练、盲读复核、固定四个候选中的选择分别报告。引用数值时写明题集、分母、评分规则与采样设置。保留原执行代码和原始判读，后续排除的问题用独立题目清单记录。仓库内发布研究脚本、汇总和有代表性的图，配套归档保存可逐条核对的原始记录及实际执行的脚本版本。[冻结结果](docs/results/final.md) · [固定回答复算](src/verifierlab/candidate_audit.py) · [研究源码索引](research/README.md)
+
 先查 `git status --short`、`git diff --check`、Python 语法、配置和文档链接。需运行测试时先取得授权，优先使用现有的唯一测试文件 [test_verifierlab.py](tests/test_verifierlab.py)。GPU 复跑按实验手册执行完整分片和步数。
 
 暂存明确的变更范围，复查暂存差异和忽略规则。提交与推送分别按授权执行，推送后核对远端和本地提交一致。模型、数据、原始输出、凭据及本地指导材料不纳入仓库。协作约定见 [AGENTS.md](AGENTS.md)。

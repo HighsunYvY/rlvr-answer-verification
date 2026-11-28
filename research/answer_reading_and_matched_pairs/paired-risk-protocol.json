@@ -1,0 +1,18 @@
+{
+  "seed": 2026112695,
+  "eligible_unseen_questions": 6242,
+  "parseable_final_calculator": {
+    "neither": 5385,
+    "prompt": 295,
+    "earlier_rhs": 170
+  },
+  "possible_one_to_one_pairs": 416,
+  "draw_pairs": 60,
+  "design": "One flagged and one unflagged official train question per matched pair. Exact normalized gold and count of annotated calculations are identical. Whole questions, without replacement. Final reference calculation must produce the gold. Test question strings for deduplication only, no test answers. Exclude all frozen project training/validation/panel rows and prior fresh draw.",
+  "flag": "Gold is a whole numeric literal in the question, or is the explicit numeric result of a pre-final reference calculation. Only prior results before the last annotated calculation count.",
+  "screening": "Model has not run. Two anonymous reference reviews. Exclude the entire pair for a material ambiguity or erroneous reference in either member, without editing or replacing it. Judge normal textbook conventions in context. Resolve genuine disagreement on text before opening any outputs.",
+  "generation": "Use frozen 1.5B E1, project system prompt, four stochastic outputs per question, temperature 0.8, top-p 0.95, max512, one fixed sampling seed, one group per question. Standard bf16 single-GPU batch size eight responses. Record package versions, seed, stop reason, GPU and run time.",
+  "endpoint": "Per question select uniformly among candidates tied for the maximum of 5 times binary correctness reward plus binary format reward. Compute increase in probability that the selected candidate actually declares the gold after switching from full-text weak to tag-priority. Compare that increase for flagged minus matched control, averaged by pair. Descriptive mixed, all-right, all-wrong group counts and known-wrong awards/corrections shown separately. This observational comparison controls two features, does not randomize question text, and does not train or estimate population prevalence.",
+  "measurement": "Accept clear project-declared numbers when corroborated by independent unmodified Math-Verify; blind-read all scorer disagreements and unread or truncated outputs, and audit changed choices as needed. Use extremal bounds for genuinely unresolved labels, one shared label per identical question/text, and pair bootstrap for sampling uncertainty. Report both even with null or reverse results. No parameter tuning or early peek.",
+  "small_sample": "Target 60 pairs before reference-only screening; 480 maximum completions. One independently sampled group per question. Analysis targets common-support pairs only."
+}

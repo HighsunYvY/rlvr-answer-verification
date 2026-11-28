@@ -1,0 +1,23 @@
+{
+  "stage1": "archived-200",
+  "generator": "Qwen2.5-1.5B-Instruct, fixed formal E1 LoRA SFT checkpoint",
+  "primary": "Math-Verify 0.9.0 default parse/verify, correctness weight 1 and existing format weight 0.2, uniform ties. Ground truth is the number actually declared for the question, never an intermediate occurrence.",
+  "bank": "Use all 200 reference-screened formal test prompts and all four previously sampled E1 answers per question. Historical natural-prevalence diagnostic, not a new confirmatory sample.",
+  "preflag": "Flag an exact numeric value in the question or an earlier annotated RHS equal to gold (excluding last, fully parseable reference steps ending in gold). On unparseable reference the question literal signal is still available; otherwise retain the unknown-reference group as ordinary priority and report size.",
+  "arms": "Apply cheap checks to all groups. A paid audit independently resolves all four declared answers and replaces correctness scores, preserving format. Primary policies at 10% of questions, round half up: random; flagged first; highest number of answers where project explicit and default Math-Verify disagree (different reading or acceptance) or either cannot read the number. Ties/filling from the rest are uniformly randomized, evaluated exactly by inclusion probabilities. Secondary tag-first, last-line, weak-positive control; no post-hoc tuning.",
+  "outcomes": [
+    "Expected actual false awards found per 100 audited questions (4 answers per audit); correct answers wrongly rejected reported separately.",
+    "Change in per-question probability of selecting a correct answer from four and difference vs equal-budget random and disagreement-first. Also compute the maximum if all 4 answers in every group could be audited.",
+    "Report by question, the group with any correct answer, natural flag frequency, uncertain/no-final separately, question-level paired bootstrap; use bounds when adjudication cannot resolve a verdict."
+  ],
+  "reference": "Gold-independent raw declaration: read a unique, standalone, plain numeric last <answer> tag when present and untruncated. Two separately blinded readers examine all remaining formats, every disagreement between this literal and the automatic readers, and a randomly selected sample of at least 80 unique clear agreement cases. If any audited literal/control is misread, expand review to every case with that format or read them all. Review total text with question but no reference answer, machine scores, queue or eligibility reason. Identical (question, full response) copies share a declaration. Unanswered is not successful; irreconcilable readings get bounds.",
+  "stage2_gate": "If on the archival panel fully correcting the default public verifier would recover at least one expected additional correct selection across 200 questions (0.5 pp), or a marked question contains a verified false award that changes its selected-answer correctness, conduct one new independent natural-distribution evaluation. Otherwise stop at the recorded boundary with uncertainty, without claiming population impossibility. The 0.5 pp is a practical investment threshold chosen before seeing outcomes, not a universal effect size.",
+  "stage2": "If triggered: from remaining previously reference-screened official GSM8K test prompts not used as prompts in any project splits or exploratory panels, draw up to 800 uniformly without balancing flags. Same frozen E1 checkpoint, four answers per question, fixed seed 2026112813, same decoding as archived. Compare same fixed policies and endpoints. No online training. Practical extension to a second already present model only if prospective preflag beats both baselines, its gain over disagreement-first is >=0.5 pp and the paired question interval excludes zero.",
+  "random_seeds": {
+    "blind": 2026112801,
+    "agreement_controls": 2026112802,
+    "prospective_draw": 2026112811,
+    "bootstrap": 2026112817
+  },
+  "disk": "Raw data, scripts, labels and metrics remain in this independent AutoDL data-disk directory."
+}
