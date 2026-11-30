@@ -10,9 +10,24 @@ from random import Random
 from statistics import mean
 from tempfile import TemporaryDirectory
 
-from .analysis import diagnose_scored_row
-from .experiment import ROOT, file_identity, prepared_inputs, read_json, verify_inventory, write_json
-from .reproduce import CLOSEOUT_CONFIG, REPAIR_POLICIES, closeout_data_config
+from verifierlab.diagnostics.analysis import diagnose_scored_row
+from verifierlab.execution.experiment import (
+    file_identity,
+    prepared_inputs,
+    read_json,
+    ROOT,
+    verify_inventory,
+    write_json,
+)
+from .reproduce import (
+    CLOSEOUT_REWARD_WEIGHTS,
+    REPAIR_POLICIES,
+    audited_withdrawals,
+    closeout_data_config,
+    closeout_plan,
+    repair_design_for_splits,
+    repair_plan,
+)
 STAGES = ("E1", "E2", "E3", "E4")
 SHARED_BASELINES = ("E0", "E1")
 CONTRASTS = (("E1", "E2"), ("E1", "E3"), ("E2", "E3"), ("E3", "E4"))
@@ -74,13 +89,13 @@ def read_evaluation(path, stage, reference, expected, settings):
         or report["stage"] != stage + "_eval" or report["settings"]["split"] != "test"
         or report["settings"] != settings or generation["num_return_sequences"] != 4
         or report["manifest_sha256"] != reference["manifest_sha256"]
+        or report["sources"] != reference["sources"] or report["model_files"] != reference["model_files"]
         or not report["model_generation_validated"]
         or report["n"] != len(expected) * 4
     ):
         raise ValueError(f"evaluation does not match the frozen test: {path}")
     if stage == "E0":
-        matching_fields = ("sources", "model_files", "preparation_sha256", "template_sha256",
-                           "resolved_generation", "profile")
+        matching_fields = ("preparation_sha256", "template_sha256", "resolved_generation", "profile")
         if (report["policy_identity"] is not None or report["code"]["dirty"]
                 or any(report[key] != reference[key] for key in matching_fields)):
             raise ValueError(f"E0 must use the original weights and the E1 evaluation settings: {path}")
@@ -154,6 +169,8 @@ def plot_curves(out, histories):
             points = [(row["step"], row[key]) for row in entries if key in row and "step" in row]
             if points:
                 ax.plot([x for x, _ in points], [y for _, y in points], marker="." if len(points) < 8 else None)
+            if key == "eval_reward" and "-e5-" in label:
+                title = "Mean development reward (full-text weak)"
             ax.set(xlabel="Optimizer step", title=title)
             ax.grid(alpha=.25)
         for ax in list(axes.flat)[len(available):]:
@@ -197,17 +214,18 @@ def evaluation_metrics(rows):
     return result
 
 
-def repair_budget_report(audits, evaluations, seeds):
+def repair_budget_report(audits, evaluations, seeds, *, plan=None):
     """Keep the main accuracy contrasts separate from the actual matched-budget subset."""
+    if plan is None:
+        plan = closeout_plan()
+    steps, width = plan["grpo_steps"], plan["repair_window_steps"]
+    caps = [plan["repair_window_cap"]] * len(range(0, steps, width))
     all_wrong, mixed = REPAIRS[:2]
     windows = {}
     matched = []
     for seed in seeds:
-        left, right = (audits[arm][seed]["windows"] for arm in (all_wrong, mixed))
-        if [w["optimizer_updates"] for w in left] != [w["optimizer_updates"] for w in right]:
-            raise ValueError(f"repair audit windows differ at seed {seed}")
-        left_counts = [w.get("withdrawn_awards", 0) for w in left]
-        right_counts = [w.get("withdrawn_awards", 0) for w in right]
+        left_counts = audited_withdrawals(audits[all_wrong][seed], steps, width, caps)
+        right_counts = audited_withdrawals(audits[mixed][seed], steps, width, left_counts)
         comparison = "mismatch"
         if left_counts == right_counts:
             comparison = "matched" if sum(left_counts) else "no_withdrawals"
@@ -227,8 +245,12 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
     work, out = Path(work_dir), Path(output_dir)
     if out.exists():
         raise FileExistsError(out)
-    plan = read_json(CLOSEOUT_CONFIG)
+    plan = closeout_plan()
     splits, split_manifest, prep = prepared_inputs(preparation_dir, plan["profile"])
+    pinned = read_json(ROOT / plan["source_config"])
+    if prep["sources"] != pinned:
+        raise ValueError(f"closeout requires the frozen sources in {plan['source_config']}")
+    model_files = prep["snapshots"]["model"]["files"]
     data_config = closeout_data_config(plan)
     excluded = set(data_config["excluded_train_indices"])
     if (
@@ -253,6 +275,7 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
         evaluations["E0"] = {seed: e0_questions for seed in seed_plan}
     policies = {}
     repair_audits = {arm: {} for arm in REPAIRS}
+    repair_design = repair_design_for_splits(plan, splits)
     for condition in conditions:
         stage, _, repair_policy = condition.partition("-")
         observed = {}
@@ -260,6 +283,9 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
             label = "e1" if stage == "E1" else f"s{seed}-{condition.lower()}"
             train_path = work / f"{label}-train"
             run, histories[label] = read_completed_training(train_path, stage, seed, revision, manifest)
+            if (run["sources"] != pinned or run["checkpoint"]["sources"] != pinned
+                    or run["model_files"] != model_files):
+                raise ValueError(f"training model differs from the frozen preparation in {label}")
             if stage == "E1" and (
                 run["optimizer_steps"] != read_json(ROOT / "configs/sft.yaml")["profiles"]["full"]["max_steps"]
                 or run["settings"]["validation_interval_steps"] != plan["sft_eval_steps"]
@@ -276,17 +302,19 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
                     or run["optimizer_steps"] != plan["grpo_steps"]
                     or run["settings"]["validation_interval_steps"] != plan["grpo_eval_steps"]
                     or run["applied_correctness_verifier"] != expected_verifier
+                    or tuple(run["settings"]["reward_weights"]) != CLOSEOUT_REWARD_WEIGHTS
+                    or train_settings["reward_weights"] != run["settings"]["reward_weights"]
                     or (seed in policies and policies[seed] != controls)
                 ):
                     raise ValueError(f"unmatched GRPO conditions in {label}")
                 policies[seed] = controls
-                if stage == "E5" and (
-                    repair is None or repair["policy"] != repair_policy
-                    or repair["window_steps"] != plan["repair_window_steps"]
-                    or repair["train_ids"] != [row["sample_id"] for row in splits["grpo"]]
-                    or repair["validation_ids"] != [row["sample_id"] for row in splits["validation"]]
-                ):
-                    raise ValueError(f"unexpected repair training plan in {label}")
+                if stage == "E5":
+                    expected_plan = repair_plan(
+                        repair_design, seed, repair_policy, work / f"s{seed}-e5-all_wrong-train",
+                        work / f"s{seed}-e5-all_wrong-training-audit/metrics.json",
+                    )
+                    if repair != expected_plan or run["settings"]["repair_plan"] != expected_plan:
+                        raise ValueError(f"unexpected repair training plan or withdrawal caps in {label}")
             _, observed[seed] = read_evaluation(
                 work / f"{label}-test", stage, run, splits["test"], settings
             )
@@ -296,6 +324,8 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
                 "peak_reserved_bytes": run["gpu"]["peak_reserved_bytes"],
             }
             if stage != "E1":
+                training[label]["training_correctness_rule"] = repair_policy if stage == "E5" else expected_verifier
+                training[label]["development_correctness_rule"] = "weak" if stage == "E5" else expected_verifier
                 audit_path = work / f"{label}-training-audit/metrics.json"
                 audit = read_json(audit_path)
                 if (audit["stage"], audit["applied_verifier"], audit["optimizer_steps"]) != (
@@ -305,6 +335,9 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
                 counts = {k: audit["training"][k] for k in REWARD_SIGNAL}
                 training[label]["reward_signal"] = counts | correction_metrics(counts)
                 if stage == "E5":
+                    # Tag priority is applied to every training answer and consumes no withdrawal quota.
+                    if repair_policy == "tag_priority":
+                        audited_withdrawals(audit, plan["grpo_steps"], plan["repair_window_steps"])
                     repair_audits[condition][seed] = audit
                     training[label]["withdrawn_awards"] = audit["training"]["withdrawn_awards"]
                     training[label]["added_awards"] = audit["training"]["added_awards"]
@@ -322,7 +355,7 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
     if e0_evaluation is not None:
         contrasts["E0->E1"] = contrast(evaluations["E0"], evaluations["E1"], seed_plan[:1])
     contrasts.update({f"{a}->{b}": contrast(evaluations[a], evaluations[b], seed_plan) for a, b in pairs})
-    budget = None if baseline_only else repair_budget_report(repair_audits, evaluations, seed_plan)
+    budget = None if baseline_only else repair_budget_report(repair_audits, evaluations, seed_plan, plan=plan)
     question_rows, curve_rows = [], []
     for stage, by_seed in evaluations.items():
         for seed, rows in by_seed.items():
@@ -331,8 +364,10 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
             question_rows.extend({"stage": stage, "seed": seed, "question": q, **values}
                                  for q, values in rows.items())
     columns = [key for key, _ in CURVES]
+    rule_columns = ("training_correctness_rule", "development_correctness_rule")
     for label, entries in histories.items():
-        curve_rows.extend({"run": label, "step": row["step"],
+        rules = {key: training[label][key] for key in rule_columns if key in training[label]}
+        curve_rows.extend({"run": label, "step": row["step"], **rules,
                            **{key: row[key] for key in columns if key in row}}
                           for row in entries if "step" in row)
     evaluation = {
@@ -341,7 +376,8 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
                 for seed, rows in by_seed.items() if stage not in SHARED_BASELINES or seed == seed_plan[0]}
         for stage, by_seed in evaluations.items()
     }
-    result = {"commit": revision, "questions": len(splits["test"]), "samples_per_question": 4,
+    result = {"commit": revision, "model": {k: pinned["model"][k] for k in ("repo_id", "revision")},
+              "questions": len(splits["test"]), "samples_per_question": 4,
               "seeds": seed_plan, "training": training, "evaluation": evaluation, "contrasts": contrasts,
               "e4_support_by_training_seed": e4_support, "repair_budget": budget,
               "interval_scope": "Paired question bootstrap conditional on the evaluated model weights."}
@@ -352,7 +388,7 @@ def build_report(work_dir, preparation_dir, output_dir, baseline_only=False, no_
         staging = Path(temp) / "report"
         staging.mkdir()
         write_csv(staging / "question-metrics.csv", ("stage", "seed", "question", *METRICS), question_rows)
-        write_csv(staging / "training-curves.csv", ("run", "step", *columns), curve_rows)
+        write_csv(staging / "training-curves.csv", ("run", "step", *columns, *rule_columns), curve_rows)
         write_json(staging / "summary.json", result)
         if not no_plots:
             plot_curves(staging, histories)

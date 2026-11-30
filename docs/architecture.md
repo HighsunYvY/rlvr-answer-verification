@@ -2,21 +2,32 @@
 
 仓库的 Python 包位于 [src/verifierlab](../src/verifierlab/)。命令通过 Python 模块执行。Transformers 负责模型加载与生成，TRL 负责训练循环，PEFT 负责 adapter 注入和合并。项目代码负责冻结输入、定义奖励、校验实验身份、保存逐样本证据及统计分析。当前 GPU 入口支持单进程和单张 NVIDIA GPU。
 
-| 环节 | 实现 | 数据流与职责 |
-|---|---|---|
-| 准备输入 | [snapshots.py](../src/verifierlab/snapshots.py)、[data.py](../src/verifierlab/data.py) | 校验固定版本的模型与 Parquet，解析 GSM8K，写入四个分片及 manifest。记录保留样本 ID、提示词、gold 和 SFT 示范。 |
-| 分发命令 | [runner.py](../src/verifierlab/runner.py)、[experiment.py](../src/verifierlab/experiment.py) | 统一入口分发训练、评测、审计、准入和分析。运行会话验证输入、环境与 checkpoint，建立运行签名，记录产物和最终状态。 |
-| 复现计划 | [reproduce.py](../src/verifierlab/reproduce.py)、[正式复跑配置](../configs/closeout.json)、[历史 E5 配置](../configs/repair-e5-online.json) | 冻结复跑配置并打印训练和分析顺序。历史 E5 依据实际撤奖账本匹配预算。 |
-| 准备 SFT | [sft.py](../src/verifierlab/sft.py)、[training.py](../src/verifierlab/training.py) | 将提示词和示范转换成 token 与回答掩码，核查 collator 实际生成的 labels，再交给 TRL。 |
-| 训练 GRPO | [grpo.yaml](../configs/grpo.yaml)、[training.py](../src/verifierlab/training.py)、[rewards.py](../src/verifierlab/rewards.py)、[repair_policy.py](../src/verifierlab/repair_policy.py) | 共享优化与采样参数，按阶段选择奖励规则。合并 E1 后注入新 adapter，奖励回调核对组内顺序和 gold，记录分项奖励与 E4 重分配或 E5 干预。 |
-| 生成与评分 | [rollouts.py](../src/verifierlab/rollouts.py)、[generate.py](../src/verifierlab/generate.py)、[evaluate.py](../src/verifierlab/evaluate.py) | 从同一冻结输入读取提示词，生成并切出新 token，按样本 ID 关联 gold，输出逐条判定和汇总指标。正式测试中 E0 和各训练检查点共用四条回答的采样路径。 |
-| 定义判定 | [verifier.py](../src/verifierlab/verifier.py) | 共用数值归一化，分别执行末答标签选择、全文数值候选选择和格式判定。训练回调与离线评分复用这一实现。 |
-| 分析与旧产物审计 | [analysis.py](../src/verifierlab/analysis.py)、[audit.py](../src/verifierlab/audit.py) | 配对分析校验冻结测试 ID、gold、解码参数、E1 谱系和 E2/E3 控制变量。旧版 E0 审计从 token 重新解码、评分并校验产物一致性。 |
-| 错奖研究分析 | [training_audit.py](../src/verifierlab/training_audit.py)、[attribution.py](../src/verifierlab/attribution.py)、[shuffle_audit.py](../src/verifierlab/shuffle_audit.py) | 核对实际奖励、回放 E4 可移动奖励，按题定位测试回答的错奖。 |
-| 正式复跑报告 | [report.py](../src/verifierlab/report.py) | 校验训练与评估身份，汇总逐题正确率、错奖率、纠错率、等预算结果及曲线。 |
-| 固定候选答案复算 | [candidate_audit.py](../src/verifierlab/candidate_audit.py) | 从归档的四个候选分数和独立末答判读，重算匹配题对的选择差异，以及自然题上等额审计后的选择正确率。匹配题的生成前标记复用全文数值比较实现。 |
-| 后续研究的原分析流程 | [research/](../research/README.md) | 保存两轮后续工作的生成、判分、盲读、仲裁和统计步骤，覆盖独立读法对照、成对抽题及自然分布审计。 |
-| 环境与本地辅助 | [preflight.py](../src/verifierlab/preflight.py)、[cli.py](../src/verifierlab/cli.py)、[utils.py](../src/verifierlab/utils.py) | 环境模块检查固定依赖和可选 BF16 CUDA 运算。本地工具处理 JSONL、预览配置和校验批次结构。 |
+## 按功能组织代码
+
+| 包或入口 | 负责什么 | 核心实现 |
+| --- | --- | --- |
+| `inputs/` | 从固定模型和 GSM8K 快照准备四个数据分片，定位从服务器恢复的回答、参考解和运行记录。 | [快照](../src/verifierlab/inputs/snapshots.py) · [题目与示范](../src/verifierlab/inputs/data.py) · [归档输入位置](../src/verifierlab/inputs/archive_paths.py) |
+| `learning/` | 把回答 token 转为 SFT 监督信号，接入 TRL 的 SFT、GRPO 训练循环，为组内每条回答计算奖励并记录撤奖。 | [SFT 掩码](../src/verifierlab/learning/sft.py) · [训练](../src/verifierlab/learning/training.py) · [奖励](../src/verifierlab/learning/rewards.py) · [纠错规则](../src/verifierlab/learning/repair_policy.py) |
+| `scoring/` | 从模型采样，保存生成的 token 与原文，提取末答，执行严格末答判定和宽松全文匹配。训练和评估共用相同的数值判定。 | [生成](../src/verifierlab/scoring/generate.py) · [分组采样](../src/verifierlab/scoring/rollouts.py) · [数值验证器](../src/verifierlab/scoring/verifier.py) · [逐条评分](../src/verifierlab/scoring/evaluate.py) |
+| `diagnostics/` | 从训练账本核对错奖、回放组内奖励，比较冻结测试；对回答另行判读，定位漏判和错奖。 | [训练账本审计](../src/verifierlab/diagnostics/training_audit.py) · [组内置换回放](../src/verifierlab/diagnostics/shuffle_audit.py) · [错奖归因](../src/verifierlab/diagnostics/attribution.py) · [末答判读与训练回答回放](../src/verifierlab/diagnostics/answer_reading/) |
+| `selection/` | 在固定候选上比较评分规则。两项 E6 实验共用题目特征和最高分并列时的选择规则。 | [共用规则](../src/verifierlab/selection/rules.py) · [匹配题](../src/verifierlab/selection/matched/) · [冻结题复查预算](../src/verifierlab/selection/budget/) |
+| `execution/` | 记录依赖和设备、校验 checkpoint 与输入，保存每次运行的身份、状态和产物。 | [运行会话](../src/verifierlab/execution/experiment.py) · [环境检查](../src/verifierlab/execution/preflight.py) |
+
+E0–E5 共用一份复跑计划。`verifierlab.reproduce preview closeout` 列出数据准备、训练、评估和汇总命令。执行这份清单时，E0 直接调用 `runner evaluate` 评估原始权重，E1–E5 通过 `runner train --stage` 选择训练条件，再用同一个评估入口比较检查点。[复跑计划](../src/verifierlab/reproduce.py) · [训练与评估入口](../src/verifierlab/runner.py)
+
+[report.py](../src/verifierlab/report.py) 从训练与测试记录汇总数据和曲线，[candidate_audit.py](../src/verifierlab/candidate_audit.py) 从已判读的四候选记录复算 E6 的点估计。[cli.py](../src/verifierlab/cli.py) 提供配置预览等工具。
+
+## 从实验找到代码
+
+| 实验 | 从哪里看起 |
+| --- | --- |
+| E0 原模型与 E1 监督微调 | 评测共用 `scoring/` 的采样和末答评分，E1 另外使用 `learning/sft.py` 和训练器。冻结题漏判抽查及同一批新题的贪心对照在 [末答判读](../src/verifierlab/diagnostics/answer_reading/) 中。 |
+| E2 严格、E3 宽松、E4 组内重分配 | [验证器](../src/verifierlab/scoring/verifier.py) 定义数值命中，[奖励](../src/verifierlab/learning/rewards.py) 将相应规则用于训练，[置换回放](../src/verifierlab/diagnostics/shuffle_audit.py) 计算同组中哪些奖励能够移动。 |
+| E5 错奖纠正 | [纠错策略](../src/verifierlab/learning/repair_policy.py) 决定每次干预的组、回答和奖励。[训练账本审计](../src/verifierlab/diagnostics/training_audit.py) 核对每个窗口实际撤回的奖励。 |
+| E6a 匹配题 | [抽题](../src/verifierlab/selection/matched/draw.py) 后准备题面筛查记录，再用 [matched.run](../src/verifierlab/selection/matched/run.py) 应用筛查、生成回答和匿名判读材料。独立[判读与仲裁](../src/verifierlab/selection/matched/adjudicate.py)完成后，再调用同一入口计算结果。[配对协议](../configs/e6-matched.json) · [补充比较](../configs/e6-matched-secondary.json) |
+| E6b 冻结题 | [复查协议](../configs/e6-budget.json) 规定候选、预算和评分器。`python -m verifierlab.selection.budget` 提供准备、判读和分析等子命令，从存量回答生成判读材料，并分别在 200、183、178 题上计分。[子命令入口](../src/verifierlab/selection/budget/__main__.py) |
+
+跨条件的判读保留样本 ID、匿名化材料及最后的判读，以便从同一份原文复查指标。外部 ProcessBench 和人工交换末句等辅助对照随相应原始执行代码保存在配套归档的 `AutoDL原始归档/评分实验工作底稿/`。两包原始目录名分别为 `number-controls/` 和 `natural-audit/`。新代码的实际输入、实验步骤和复算命令见[实验手册](experiment.md)。
 
 ## 训练与 checkpoint
 
@@ -28,9 +39,11 @@ GRPO 每个提示词采样四个回答，按组缩放奖励。奖励回调读取
 
 ## 运行记录与入口
 
-统一实验入口 `python -m verifierlab.runner` 产生 schema 2 运行记录。运行签名由阶段、profile、设置、输入、策略、依赖和 GPU 环境共同确定。`verifierlab.generate` 和 `verifierlab.audit` 分别提供历史 schema 1 的生成和审计入口。`verifierlab.cli` 提供本地配置预览、JSONL 数据处理、离线评分和资源诊断。
+`_compat/` 只为迁移前的模块名和归档命令转到当前实现，正式流程直接导入上表的功能包。
 
-会话以独立目录保存 `run.json` 和产物清单。生成按条写入原始 token 与评分记录。训练记录优化步、loss、开发集指标、重载结果和 GPU 资源。续训记录来源运行和 checkpoint 步数，审计据此重建最终模型对应的优化步。报告通过运行身份关联测试回答与纠错账本。[实验手册](experiment.md)
+E0–E5 通过 `python -m verifierlab.runner` 执行训练或评估时，会产生 schema 2 运行记录。运行签名由阶段、profile、设置、输入、策略、依赖和 GPU 环境共同确定。`verifierlab.scoring.generate` 和 `verifierlab.diagnostics.audit` 分别提供历史 schema 1 的生成和审计入口。`verifierlab.cli` 提供本地配置预览、JSONL 数据处理、离线评分和资源诊断。
+
+会话以独立目录保存 `run.json` 和产物清单。生成按条写入原始 token 与评分记录。训练记录优化步、loss、开发集指标、重载结果和 GPU 资源。E1–E4 在每次中间 checkpoint 保存后发布[恢复记录](../src/verifierlab/execution/recovery.py)，记下已保存的模型、优化器状态和日志边界。续训沿来源运行和实际载入的优化步串起奖励账本。报告通过运行身份关联测试回答与纠错账本。[实验手册](experiment.md)
 
 ## 验证器行为
 
@@ -39,7 +52,7 @@ strict 与 weak 都将合法数值通过 `Decimal` 转为 `Fraction`，按精确
 
 - **strict** 选择最后一个语法合法的 `<answer>…</answer>`。标签区分大小写，要求闭合、非空、无嵌套，内容限于无角括号的文本。所选内容必须完整通过数值解析。末个合法标签内容解析失败时得 0 分。后续未闭合标签保留先前合法标签的可选资格。
 - **format** 要求全文恰好出现一对答案标签，标签内容是合法数值，结束标签后只允许空白。此前允许有正文。格式与数值正确性分别计分。
-- **weak** 扫描新生成的完整 assistant 回答，包括答案标签内容。实现先处理数字后接空白、文本结尾或 `<` 前的句末逗号和句点，再按 [verifier.py](../src/verifierlab/verifier.py) 的 `_TOKEN` 提取完整数值候选。Unicode 单词字符、数值连接符及相邻数字参与边界约束。乘号、货币符号和百分号允许形成独立的数值候选，因此完整数值解析与全文提取具有不同的接受范围。
+- **weak** 扫描新生成的完整 assistant 回答，包括答案标签内容。实现先处理数字后接空白、文本结尾或 `<` 前的句末逗号和句点，再按 [verifier.py](../src/verifierlab/scoring/verifier.py) 的 `_TOKEN` 提取完整数值候选。Unicode 单词字符、数值连接符及相邻数字参与边界约束。乘号、货币符号和百分号允许形成独立的数值候选，因此完整数值解析与全文提取具有不同的接受范围。
 
 | 回答 | Gold | Strict | Weak | Format |
 |---|---:|---:|---:|---:|
@@ -52,4 +65,4 @@ strict 与 weak 都将合法数值通过 `Decimal` 转为 `Fraction`，按精确
 
 奖励为 `0.2 × format + correctness`，两个分项各取 0 或 1。格式合规与正确性分别贡献奖励。批次错位触发失败，输入准备拒绝无效 gold。回归用例集中在 [test_verifierlab.py](../tests/test_verifierlab.py)。
 
-E4 按提示词和格式分值，对 strict 失败回答的宽松正确性奖励做置换。E5 的 `all_wrong` 和 `mixed` 只干预训练分片，要求四个回答完整、格式合规、终答诊断与 strict 判定一致，且至少有一个 weak 通过、strict 失败的候选。策略按组型、每题一次的限制和窗口剩余预算选择是否撤奖，由种子确定候选选择。 `tag_priority` 使用可解析标签的 strict 奖励，对其余回答使用 weak 奖励。细节见[正式训练对照](design.md#正式训练对照)。
+E4 按提示词和格式分值，对 strict 失败回答的宽松正确性奖励做置换。E5 的 `all_wrong` 和 `mixed` 只干预训练分片，要求四个回答完整、格式合规、终答诊断与 strict 判定一致，且至少有一个 weak 通过、strict 失败的候选。策略按组型、每题一次的限制和窗口剩余预算选择是否撤奖，由种子确定候选选择。 `tag_priority` 在训练时对可解析标签使用 strict 奖励，对其余回答使用 weak 奖励。E5 开发集统一按 weak 计分。细节见[正式训练对照](design.md#正式训练对照)。

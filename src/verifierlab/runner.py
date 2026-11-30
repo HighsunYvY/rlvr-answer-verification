@@ -2,15 +2,19 @@
 import argparse
 import json
 
-from .analysis import analyze, audit_answers
-from .attribution import attribute_answers
-from .experiment import approve, read_json
-from .rollouts import approve_weak, load_repair_panel, run_rollouts
-from .repair_replay import replay_repairs
-from .repair_study import compare_repair_evaluations, repair_curve, select_cohort
-from .shuffle_audit import replay_e4
-from .training import train
-from .training_audit import audit_training
+from verifierlab.diagnostics.analysis import analyze, audit_answers
+from verifierlab.diagnostics.attribution import attribute_answers
+from verifierlab.diagnostics.repair_replay import replay_repairs
+from verifierlab.diagnostics.repair_study import (
+    compare_repair_evaluations,
+    repair_curve,
+    select_cohort,
+)
+from verifierlab.diagnostics.shuffle_audit import replay_e4
+from verifierlab.diagnostics.training_audit import audit_training
+from verifierlab.execution.experiment import approve, read_json
+from verifierlab.learning.training import train
+from verifierlab.scoring.rollouts import approve_weak, load_repair_panel, run_rollouts
 
 
 def main():

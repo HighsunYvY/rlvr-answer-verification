@@ -1,10 +1,18 @@
 """Dependency-free config loading and optional runtime diagnostics."""
 import importlib.metadata
 import json
+from pathlib import Path
 import platform
 import shutil
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 PACKAGES = ("torch", "transformers", "trl", "peft", "datasets", "accelerate", "pytest", "ruff")
+
+
+def read_jsonl(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
 
 
 def load_config(path):

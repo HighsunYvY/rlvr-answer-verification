@@ -5,13 +5,28 @@ import json
 from pathlib import Path
 import shlex
 
-from .experiment import ROOT, file_identity, prepared_inputs, read_json, verify_inventory, write_json
-from .rollouts import load_repair_panel
+from verifierlab.execution.experiment import (
+    file_identity,
+    prepared_inputs,
+    read_json,
+    ROOT,
+    verify_inventory,
+    write_json,
+)
+from verifierlab.scoring.rollouts import load_repair_panel
 
 
 REPAIR_CONFIG = Path('configs/repair-e5-online.json')
 CLOSEOUT_CONFIG = ROOT / 'configs/closeout.json'
+CLOSEOUT_REWARD_WEIGHTS = (0.2, 1.0)
 REPAIR_POLICIES = ('all_wrong', 'mixed', 'tag_priority')
+
+
+def closeout_plan():
+    """The fixed E4 replay and E6 selection protocols both use these reward weights."""
+    if tuple(read_json(ROOT / 'configs/grpo.yaml')['reward_weights']) != CLOSEOUT_REWARD_WEIGHTS:
+        raise ValueError('the formal study requires format weight 0.2 and correctness weight 1.0')
+    return read_json(CLOSEOUT_CONFIG)
 
 
 def closeout_data_config(design):
@@ -29,15 +44,38 @@ def closeout_data_config(design):
 
 
 def closeout_repair_design(plan, preparation_dir):
-    splits, manifest, _ = prepared_inputs(preparation_dir, plan['profile'])
-    if manifest['data_config'] != closeout_data_config(plan):
+    splits, manifest, prep = prepared_inputs(preparation_dir, plan['profile'])
+    if (manifest['data_config'] != closeout_data_config(plan)
+            or prep['sources'] != read_json(ROOT / plan['source_config'])):
         raise ValueError('repair training requires the clean closeout preparation')
+    return repair_design_for_splits(plan, splits)
+
+
+def repair_design_for_splits(plan, splits):
     steps, width = plan['grpo_steps'], plan['repair_window_steps']
     return {'seeds': plan['grpo_seeds'], 'policies': REPAIR_POLICIES,
             'max_steps': steps, 'window_steps': width,
             'all_wrong_caps': [plan['repair_window_cap']] * ((steps + width - 1) // width),
             'train_ids': [row['sample_id'] for row in splits['grpo']],
             'validation_ids': [row['sample_id'] for row in splits['validation']]}
+
+
+def audited_withdrawals(audit, steps, width, caps=None):
+    """Check the complete sequence of optimizer-step windows, including zero withdrawals."""
+    starts = range(0, steps, width)
+    if (audit['optimizer_steps'] != steps or audit['window_steps'] != width
+            or len(audit['windows']) != len(starts) or (caps is not None and len(caps) != len(starts))):
+        raise ValueError('audit does not cover the prescribed withdrawal windows')
+    counts = []
+    for index, (start, window) in enumerate(zip(starts, audit['windows'], strict=True)):
+        count = window.get('withdrawn_awards', 0)
+        if (window['optimizer_updates'] != [start + 1, min(start + width, steps)]
+                or type(count) is not int or count < 0 or (caps is not None and count > caps[index])):
+            raise ValueError('invalid withdrawal window boundaries, count or cap')
+        counts.append(count)
+    if sum(counts) != audit['training'].get('withdrawn_awards', 0):
+        raise ValueError('window totals differ from recorded withdrawals')
+    return counts
 
 
 def repair_plan(design, seed, policy, all_wrong_run=None, all_wrong_audit=None):
@@ -63,21 +101,10 @@ def repair_plan(design, seed, policy, all_wrong_run=None, all_wrong_audit=None):
             or audit['stage'] != 'E5' or audit['applied_verifier'] != 'repair'
             or Path(audit['source_run']).name != run_dir.name
             or ('source_run_sha256' in audit
-                and audit['source_run_sha256'] != file_identity(run_dir / 'run.json')['sha256'])
-            or audit['window_steps'] != design['window_steps']
-            or audit['optimizer_steps'] != design['max_steps']
-            or len(audit['windows']) != len(caps)):
+                and audit['source_run_sha256'] != file_identity(run_dir / 'run.json')['sha256'])):
         raise ValueError('the all-wrong audit must match a completed training run of this seed and plan')
-    matched = []
     width = design['window_steps']
-    for i, (window, cap) in enumerate(zip(audit['windows'], caps, strict=True)):
-        count = window.get('withdrawn_awards', 0)
-        if (window['optimizer_updates'] != [i * width + 1, min((i + 1) * width, design['max_steps'])]
-                or type(count) is not int or not 0 <= count <= cap):
-            raise ValueError('invalid all-wrong withdrawal window')
-        matched.append(count)
-    if sum(matched) != audit['training'].get('withdrawn_awards', 0):
-        raise ValueError('window totals differ from recorded withdrawals')
+    matched = audited_withdrawals(audit, design['max_steps'], width, caps)
     ledger = 'reward-groups.jsonl'
     verify_inventory(run_dir, {ledger: run['artifacts'][ledger]})
     observed = Counter()
@@ -100,7 +127,6 @@ class CommandPlan:
         self.bank = Path(args.probe_dir) if args.probe_dir else self.out / 'random-panel'
         self.prep = Path(args.preparation_dir)
         self.model = Path(args.model_dir)
-        self.config = read_json(ROOT / REPAIR_CONFIG)
 
     def command(self, module, *args):
         print(shlex.join((self.python, '-m', f'verifierlab.{module}', *map(str, args))))
@@ -120,10 +146,11 @@ class CommandPlan:
                      '--generations-per-question', 4, '--output-dir', self.out / f'{name}-audit')
 
     def baselines(self, seeds=(44,), steps=100, eval_steps=100, sft_eval_steps=100,
-                  data_config=None, seed_in_name=False):
+                  data_config=None, seed_in_name=False, sources='configs/sources-1.5b.json'):
         e1 = self.out / 'e1-train'
         data_args = ['--data-config', data_config] if data_config else []
-        self.command('snapshots', '--sources', 'configs/sources-1.5b.json', *data_args,
+        self.command('inputs.snapshots', '--sources', sources,
+                     '--model-dir', self.model, *data_args,
                      '--profile', 'full', '--output-dir', self.prep)
         self.run('e0-test', 'evaluate', '--split', 'test', '--sampled-test')
         self.audit_test('e0-test', 'test')
@@ -151,11 +178,12 @@ class CommandPlan:
                              self.out / f'{prefix}heldout-{arm}-e3')
 
     def closeout(self):
-        plan = read_json(CLOSEOUT_CONFIG)
+        plan = closeout_plan()
         config = self.out / 'data-config.json'
         self.command('reproduce', 'closeout-data', '--output', config)
         self.baselines(plan['grpo_seeds'], plan['grpo_steps'], plan['grpo_eval_steps'],
-                       plan['sft_eval_steps'], data_config=config, seed_in_name=True)
+                       plan['sft_eval_steps'], data_config=config, seed_in_name=True,
+                       sources=plan['source_config'])
         self.command('report', '--work-dir', self.out, '--preparation-dir', self.prep,
                      '--baseline-only', '--no-plots', '--output-dir', self.out / 'baseline-report')
         for seed in plan['grpo_seeds']:
@@ -191,8 +219,9 @@ class CommandPlan:
         print(f'# Compare selected train_ids with the frozen IDs in {REPAIR_CONFIG}.')
 
     def online(self):
-        for seed in self.config['seeds']:
-            for policy in self.config['policies']:
+        config = read_json(ROOT / REPAIR_CONFIG)
+        for seed in config['seeds']:
+            for policy in config['policies']:
                 tag = f's{seed}-{policy}'
                 plan = self.out / f'{tag}-plan.json'
                 source = []
@@ -202,26 +231,26 @@ class CommandPlan:
                 self.command('reproduce', 'repair-plan', '--seed', seed, '--policy', policy,
                              '--output', plan, *source)
                 self.run(f'{tag}-train', 'train', '--stage', 'E5', '--training-seed', seed,
-                         '--max-steps', self.config['max_steps'], '--eval-steps', self.config['max_steps'],
+                         '--max-steps', config['max_steps'], '--eval-steps', config['max_steps'],
                          '--repair-plan', plan, '--sft-run', self.e1)
                 self.audit_training(f'{tag}-train', f'{tag}-audit',
-                                    '--window-steps', self.config['window_steps'])
-        for seed in self.config['seeds']:
-            for policy in self.config['policies']:
+                                    '--window-steps', config['window_steps'])
+        for seed in config['seeds']:
+            for policy in config['policies']:
                 tag = f's{seed}-{policy}'
                 self.run(f'{tag}-test', 'evaluate', '--split', 'test', '--sampled-test',
                          '--checkpoint-dir', self.out / f'{tag}-train', '--sft-run', self.e1)
         print('# Check actual withdrawn_awards in each audit before interpreting a budget-matched comparison.')
         for left, right in (('all_wrong', 'mixed'), ('weak_control', 'tag_priority')):
             pairs = []
-            for seed in self.config['seeds']:
+            for seed in config['seeds']:
                 pairs.extend(('--left', self.out / f's{seed}-{left}-test',
                               '--right', self.out / f's{seed}-{right}-test'))
             self.command('runner', 'compare-repairs', '--preparation-dir', self.prep,
                          *pairs, '--output', self.out / f'contrast-{right}-{left}.json')
 
     def offline(self):
-        self.command('study_analysis', 'panel-rewards', '--probe-dir', self.bank,
+        self.command('diagnostics.study_analysis', 'panel-rewards', '--probe-dir', self.bank,
                      '--preparation-dir', self.prep, '--output', self.out / 'panel-reward-counts.json')
         review = 'configs/repair-archived-final-review.json'
         print(f'# Add --review-file {review} only for the original archived bank.')

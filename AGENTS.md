@@ -10,3 +10,9 @@
 - Preserve unrelated user edits and raw experimental evidence. Never commit data, models, caches, credentials, checkpoints or large outputs.
 - Complete one logical unit with applicable checks and staged-diff/ignore review. Commit and push only when each operation is explicitly authorized. Verify remote SHA after a push and report failures. See CONTRIBUTING.md.
 - Local `guiding/` is ignored and must never be staged, packaged or deployed. It may contain temporary mentoring instructions; it is not a runtime dependency or public documentation source.
+
+## Where changes belong
+
+- Place implementation in the existing functional packages under `src/verifierlab/`. Use `inputs/` for data and snapshots, `learning/` for SFT and GRPO, `scoring/` for generation and verification, `diagnostics/` for training audits and answer reading, `selection/` for ranking fixed candidates, and `execution/` for environment and run identity. The module names in `_compat/` support archived callers.
+- Keep the E0–E5 training plan and E6 sampling and scoring protocols in `configs/`. Maintain the E6a generation and scoring entry point in `src/verifierlab/selection/matched/run.py` and the E6b subcommands in `src/verifierlab/selection/budget/__main__.py`.
+- Maintain the [code map](docs/architecture.md), [experimental design](docs/design.md) and [runbook and results](docs/experiment.md) when their subject changes. Figures used by the runbook belong in `docs/figures/`. Keep per-answer records and full training artifacts in the separate experiment archive.

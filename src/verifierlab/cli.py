@@ -4,14 +4,10 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from .data import make_splits, read_test_audit, test_exclusion_indices
-from .evaluate import aggregate_metrics, score_prediction
-from .utils import diagnostics, load_config, validate_grpo
 
-
-def read_jsonl(path):
-    with open(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+from verifierlab.inputs.data import make_splits, read_test_audit, test_exclusion_indices
+from verifierlab.scoring.evaluate import aggregate_metrics, score_prediction
+from .utils import REPO_ROOT, diagnostics, load_config, read_jsonl, validate_grpo
 
 
 def write_json(path, value):
@@ -24,7 +20,7 @@ def prepare_main(argv=None):
     parser = argparse.ArgumentParser(description="Split LOCAL GSM8K JSONL; no network access")
     parser.add_argument('--train-jsonl', required=True)
     parser.add_argument('--test-jsonl', required=True)
-    parser.add_argument('--config', default='configs/data.yaml')
+    parser.add_argument('--config', default=REPO_ROOT / 'configs/data.yaml')
     parser.add_argument('--profile', choices=['smoke', 'pilot', 'full'], default='smoke')
     parser.add_argument('--source-revision', required=True, help='dataset commit SHA, or synthetic-local')
     parser.add_argument('--output-dir', required=True, help='new directory; refuses overwrite')

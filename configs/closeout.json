@@ -1,5 +1,6 @@
 {
   "profile": "full",
+  "source_config": "configs/sources-1.5b.json",
   "grpo_seeds": [42, 43, 44],
   "grpo_steps": 300,
   "grpo_eval_steps": 150,

@@ -14,24 +14,151 @@ import unittest
 from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
-from verifierlab.analysis import audit_answers, paired_difference, replay_group_rewards, wilson
-from verifierlab.audit import reconcile_rows
-from verifierlab.data import grpo_record, make_splits, parse_sample
-from verifierlab.evaluate import (aggregate_metrics, diagnose_final_answer, explicit_final_metrics,
-                                 score_prediction)
-from verifierlab.experiment import Session, approve, fingerprint, inventory, training_segments, verify_inventory
-from verifierlab.generate import completion_record, load_frozen, run, score_frozen
-from verifierlab.preflight import check_environment, main as preflight_main
-from verifierlab.report import METRICS, REPAIRS, correction_metrics, repair_budget_report
+
+from verifierlab.diagnostics.analysis import (
+    audit_answers,
+    paired_difference,
+    replay_group_rewards,
+    wilson,
+)
+from verifierlab.diagnostics.audit import reconcile_rows
+from verifierlab.diagnostics.training_audit import reward_batches
+from verifierlab.execution.experiment import (
+    approve,
+    fingerprint,
+    inventory,
+    Session,
+    training_segments,
+    verify_inventory,
+)
+from verifierlab.execution.preflight import check_environment, main as preflight_main
+from verifierlab.execution.recovery import REWARD_LOGS, recovery_record, save_recovery, verify_reward_prefixes
+from verifierlab.inputs.data import grpo_record, make_splits, parse_sample
+from verifierlab.inputs.snapshots import (
+    file_identity,
+    freeze_data,
+    prepare,
+    validate_sources,
+    verify_snapshot,
+)
+from verifierlab.learning.rewards import format_reward, strict_accuracy_reward, weak_accuracy_reward
+from verifierlab.learning.sft import inspect_labels, tokenize_completion
+from verifierlab.learning.training import (
+    compare_probe,
+    forward_probe,
+    initial_validation_context,
+    trace_reward,
+)
+from verifierlab.report import correction_metrics, METRICS, repair_budget_report, REPAIRS
 from verifierlab.reproduce import CLOSEOUT_CONFIG, closeout_data_config
-from verifierlab.rewards import format_reward, strict_accuracy_reward, weak_accuracy_reward
-from verifierlab.rollouts import group_signal
-from verifierlab.sft import inspect_labels, tokenize_completion
-from verifierlab.snapshots import file_identity, freeze_data, prepare, validate_sources, verify_snapshot
-from verifierlab.training import compare_probe, forward_probe, initial_validation_context, trace_reward
-from verifierlab.training_audit import reward_batches
+from verifierlab.scoring.evaluate import (
+    aggregate_metrics,
+    diagnose_final_answer,
+    explicit_final_metrics,
+    score_prediction,
+)
+from verifierlab.scoring.generate import completion_record, load_frozen, run, score_frozen
+from verifierlab.scoring.rollouts import group_signal
+from verifierlab.scoring.verifier import (
+    extract_final_answer,
+    format_compliant,
+    normalize_number,
+    strict_verifier,
+    weak_verifier,
+)
+from verifierlab.selection.rules import reference_stratum, winner_weights
 from verifierlab.utils import load_config, validate_grpo
-from verifierlab.verifier import extract_final_answer, format_compliant, normalize_number, strict_verifier, weak_verifier
+
+
+class CandidateSelectionTests(unittest.TestCase):
+    def test_matched_screen_excludes_only_ids_from_the_draw(self):
+        from verifierlab.selection.matched.screen import excluded_review_ids
+
+        draw = [{"review_id": i} for i in range(1, 121)]
+        expected = set(range(1, 19))
+        self.assertEqual(excluded_review_ids({str(i): "reason" for i in expected}, draw), expected)
+        with self.assertRaises(ValueError):
+            excluded_review_ids([*range(1, 18), 121], draw)
+
+    def test_matched_batches_bind_inputs_and_keep_completed_archive_readable(self):
+        from verifierlab.selection.matched.generate import completed_rows, generation_run_id, read_batch
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            batch_dir = directory / "paired-risk-batches"
+            batch_dir.mkdir()
+            old = batch_dir / "000.jsonl"
+            old.write_text('{"q": "train:8", "j": 0}\n')
+            self.assertEqual(list(completed_rows(directory, {})), [{"q": "train:8", "j": 0}])
+            with self.assertRaises(ValueError):
+                generation_run_id(directory, {"prompt": "question A"})
+            old.unlink()
+            run_id = generation_run_id(directory, {"prompt": "question A"})
+            self.assertEqual(generation_run_id(directory, {"prompt": "question A"}), run_id)
+            with self.assertRaises(ValueError):
+                generation_run_id(directory, {"prompt": "question B"})
+            rows = [{"q": "train:8", "j": j, "batch": 0, "seed": 12} for j in range(4)]
+            saved = batch_dir / "000.json"
+            saved.write_text(json.dumps(dict(run_id=run_id, batch=0, responses=rows,
+                                             generation_seconds=1.5)))
+            self.assertEqual(read_batch(saved, run_id, 0, ["train:8"], 12)["generation_seconds"], 1.5)
+            with self.assertRaises(ValueError):
+                read_batch(saved, "another-run", 0, ["train:8"], 12)
+
+    def test_matched_draw_requires_calculations_even_when_prompt_contains_gold(self):
+        question, reference = "There are 7 apples.", "Seven apples. #### 7"
+        self.assertEqual(reference_stratum(question, reference), ("prompt", 0))
+        self.assertEqual(reference_stratum(question, reference, require_calculations=True),
+                         ("unknown_reference", 0))
+
+    def test_format_breaks_reward_ties_before_uniform_selection(self):
+        self.assertEqual(winner_weights([1, 0, 1, 1], [0, 1, 1, 1]), (0, 0, 0.5, 0.5))
+
+
+class BudgetBlindReadingTests(unittest.TestCase):
+    def test_legacy_readings_require_the_original_packet_and_group_members(self):
+        from verifierlab.selection.budget.answer_review import lock_answers
+
+        def write_rows(directory, name, rows):
+            (directory / name).write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work, source = Path(tmp) / "work", Path(tmp) / "original"
+            for directory in (work, source):
+                directory.mkdir()
+                write_rows(directory, "questions.jsonl", [dict(q="q", question="How many?")])
+                write_rows(directory, "review.jsonl",
+                           [dict(i=1, question="How many?", completion="seven")])
+                write_rows(directory, "review-key.jsonl", [dict(i=1, q="q", control=False)])
+                write_rows(directory, "answers.jsonl",
+                           [dict(q="q", j=j, text=t, truncated=False)
+                            for j, t in enumerate(("seven", "other", "other", "other"))])
+                write_rows(directory, "scores.jsonl",
+                           [dict(q="q", j=j, read_id=1 if j == 0 else None) for j in range(4)])
+                for name in ("reader-a.jsonl", "reader-b.jsonl"):
+                    write_rows(directory, name, [dict(i=1, v="7")])
+
+            with patch("verifierlab.selection.budget.answer_review.panel_directory", return_value=work):
+                with self.assertRaisesRegex(ValueError, "blind text"):
+                    lock_answers()
+                for name in ("reader-a.jsonl", "reader-b.jsonl"):
+                    write_rows(work, name, [dict(i=1, question="How many?", completion="five", v="7")])
+                with self.assertRaisesRegex(ValueError, "blind text"):
+                    lock_answers()
+                # The same blind ID and text now refer to a different group member.
+                write_rows(source, "answers.jsonl",
+                           [dict(q="q", j=j, text=t, truncated=False)
+                            for j, t in enumerate(("other", "seven", "other", "other"))])
+                write_rows(source, "scores.jsonl",
+                           [dict(q="q", j=j, read_id=1 if j == 1 else None) for j in range(4)])
+                with self.assertRaisesRegex(ValueError, "matching candidates"):
+                    lock_answers(from_archive=source)
+                for name in ("answers.jsonl", "scores.jsonl"):
+                    (source / name).write_bytes((work / name).read_bytes())
+                self.assertEqual(lock_answers(from_archive=source), 0)
+                for name in ("reader-a.jsonl", "reader-b.jsonl"):
+                    write_rows(work, name, [dict(i=1, question="How many?", completion="seven", v="7")])
+                self.assertEqual(lock_answers(), 0)
 
 
 class AuditTokenizer:
@@ -109,6 +236,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CliTests(unittest.TestCase):
+    def test_archived_imports_share_the_current_module(self):
+        for old, current in (('evaluate', 'scoring.evaluate'),
+                             ('repair_policy', 'learning.repair_policy')):
+            with self.subTest(module=old):
+                self.assertIs(importlib.import_module(f'verifierlab.{old}'),
+                              importlib.import_module(f'verifierlab.{current}'))
+
     def run_module(self, module, *args):
         return subprocess.run(
             [sys.executable, '-m', f'verifierlab.{module}', *args],
@@ -219,6 +353,16 @@ class ConfigTests(unittest.TestCase):
 
 
 class CloseoutEvidenceTests(unittest.TestCase):
+    def test_formal_report_rejects_older_preparation_model_before_reading_runs(self):
+        from verifierlab.report import build_report
+
+        prep = {'sources': load_config(ROOT / 'configs/sources.json')}
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            'verifierlab.report.prepared_inputs', return_value=({}, {}, prep)
+        ):
+            with self.assertRaisesRegex(ValueError, 'frozen sources'):
+                build_report(tmp, tmp, Path(tmp) / 'report')
+
     def test_resume_audits_only_the_active_prefix_and_suffix(self):
         def write_rewards(directory, steps):
             for name in ('reward-inputs', 'reward-groups', 'reward-rollouts'):
@@ -269,16 +413,33 @@ class CloseoutEvidenceTests(unittest.TestCase):
     def test_budget_comparison_excludes_zero_and_unmatched_withdrawals(self):
         left, right = REPAIRS[:2]
         seeds = (42, 43, 44)
+        plan = {'grpo_steps': 25, 'repair_window_steps': 25, 'repair_window_cap': 4}
         def audited(counts):
-            return {seed: {'windows': [{'optimizer_updates': [1, 25], 'withdrawn_awards': count}]}
+            return {seed: {'window_steps': 25, 'optimizer_steps': 25,
+                           'training': {'withdrawn_awards': count},
+                           'windows': [{'optimizer_updates': [1, 25], 'withdrawn_awards': count}]}
                     for seed, count in zip(seeds, counts, strict=True)}
         audits = {left: audited([2, 2, 0]), right: audited([2, 1, 0])}
         evaluations = {arm: {seed: {'test:1': dict.fromkeys(METRICS, 0.0)} for seed in seeds}
                        for arm in (left, right)}
-        result = repair_budget_report(audits, evaluations, seeds)
+        result = repair_budget_report(audits, evaluations, seeds, plan=plan)
         self.assertEqual(result['matched_nonzero_seeds'], [42])
         self.assertEqual(result['by_seed'][43]['status'], 'mismatch')
         self.assertEqual(result['by_seed'][44]['status'], 'no_withdrawals')
+
+    def test_budget_comparison_rejects_coarse_windows_and_shifted_withdrawals(self):
+        plan = {'grpo_steps': 50, 'repair_window_steps': 25, 'repair_window_cap': 4}
+        def audit(width, windows):
+            return {'window_steps': width, 'optimizer_steps': 50, 'training': {'withdrawn_awards': 1},
+                    'windows': [{'optimizer_updates': bounds, 'withdrawn_awards': count}
+                                for bounds, count in windows]}
+        coarse = audit(50, [([1, 50], 1)])
+        first = audit(25, [([1, 25], 1), ([26, 50], 0)])
+        second = audit(25, [([1, 25], 0), ([26, 50], 1)])
+        for left, right in ((coarse, coarse), (first, second)):
+            audits = {REPAIRS[0]: {42: left}, REPAIRS[1]: {42: right}}
+            with self.assertRaisesRegex(ValueError, 'withdrawal window'):
+                repair_budget_report(audits, {}, (42,), plan=plan)
 
 
 def raw(prefix, n):
@@ -371,7 +532,7 @@ class EvaluationTests(unittest.TestCase):
         rows = [{**score_prediction(f'train:1#g{i}', text, '42', 20),
                  'source_sample_id': 'train:1', 'group_member': i, 'truncated': False}
                 for i, text in enumerate(texts)]
-        with tempfile.TemporaryDirectory() as tmp, patch('verifierlab.analysis.prepared_inputs',
+        with tempfile.TemporaryDirectory() as tmp, patch('verifierlab.diagnostics.analysis.prepared_inputs',
                 return_value=(references, {}, {'split_manifest_sha256': 'fixture'})):
             source = Path(tmp) / 'scored.jsonl'
             output = Path(tmp) / 'diagnosis'
@@ -457,12 +618,15 @@ class ExperimentTests(unittest.TestCase):
     def test_grpo_forwarding_and_group_order(self):
         rows = [{'sample_id': str(i), 'ground_truth':'42', 'prompt': [], 'partition':'train'} for i in range(2)]
         with tempfile.TemporaryDirectory() as tmp:
-            reward, calls = trace_reward(rows, Path(tmp), 'weak', 2)
+            reward, calls = trace_reward(rows, Path(tmp), 'weak', 2, weights=(0.5, 2.0))
             result = reward(completions=['42 then <answer>7</answer>']*2,
                             ground_truth=['42']*2, sample_id=['0']*2, prompts=[[],[]],
                             completion_ids=[[1],[1]], partition=['train']*2)
             self.assertEqual(result, [1.,1.])
             self.assertEqual(len(calls), 1)
+            group = calls[0]['groups'][0]
+            self.assertEqual(group['selected_total_rewards'], [2.5, 2.5])
+            self.assertEqual(group['weak_signal']['total_rewards'], [2.5, 2.5])
             with self.assertRaises(ValueError):
                 reward(completions=['x']*2, ground_truth=['42']*2, sample_id=['0','1'],
                        prompts=[[],[]], completion_ids=[[1],[1]], partition=['train']*2)
@@ -482,7 +646,7 @@ class ExperimentTests(unittest.TestCase):
         self.assertGreater(ci[1], 0)
 
     def test_failed_checkpoint_is_not_promoted(self):
-        from verifierlab.experiment import checkpoint
+        from verifierlab.execution.experiment import checkpoint
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root/'checkpoint.json').write_text(json.dumps({'stage':'E1'}))
@@ -493,7 +657,7 @@ class ExperimentTests(unittest.TestCase):
 
     def test_partial_analysis_and_gold_anchor(self):
         from unittest.mock import patch
-        from verifierlab.analysis import analyze
+        from verifierlab.diagnostics.analysis import analyze
         frozen = [{'sample_id': str(i), 'ground_truth':'42',
                    'prompt':[{'role':'system','content':'instruction'},{'role':'user','content':'question'}]} for i in range(4)]
         with tempfile.TemporaryDirectory() as tmp:
@@ -511,7 +675,7 @@ class ExperimentTests(unittest.TestCase):
                           'artifacts':inventory(root)}
                 (root/'run.json').write_text(json.dumps(report))
                 paths[stage] = root
-            with patch('verifierlab.analysis.prepared_inputs', return_value=(
+            with patch('verifierlab.diagnostics.analysis.prepared_inputs', return_value=(
                     {'test':frozen}, {}, {'split_manifest_sha256':'manifest'})):
                 summary = analyze(paths, Path(tmp)/'analysis', preparation_dir='fixture')
                 self.assertEqual(summary['missing_conditions'], ['E2','E3'])
@@ -519,7 +683,7 @@ class ExperimentTests(unittest.TestCase):
                 self.assertEqual(summary['paired_explicit_final']['E0->E1']['jointly_determined'], 4)
                 self.assertEqual(summary['paired_weak_rewarded_wrong_final']['E0->E1']['gains'], 0)
             wrong = [{'sample_id':str(i),'ground_truth':'7'} for i in range(4)]
-            with patch('verifierlab.analysis.prepared_inputs', return_value=(
+            with patch('verifierlab.diagnostics.analysis.prepared_inputs', return_value=(
                     {'test':wrong}, {}, {'split_manifest_sha256':'manifest'})):
                 with self.assertRaises(ValueError):
                     analyze(paths, Path(tmp)/'bad', preparation_dir='fixture')
@@ -588,7 +752,7 @@ class GenerationTests(unittest.TestCase):
     def test_failure_evidence_and_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'run'
-            with patch('verifierlab.generate.code_revision', return_value={'dirty': True}):
+            with patch('verifierlab.scoring.generate.code_revision', return_value={'dirty': True}):
                 with self.assertRaisesRegex(ValueError, 'clean committed'):
                     run(Path(tmp) / 'missing', Path(tmp) / 'model', out)
             report = json.loads((out / 'run.json').read_text())
@@ -658,11 +822,73 @@ class GRPOInitialValidationTests(unittest.TestCase):
             self.assertFalse(hasattr(trainer, 'current_gradient_accumulation_steps'))
 
 
+class CheckpointRecoveryTests(unittest.TestCase):
+    def test_weak_audit_rejects_a_whole_missing_group(self):
+        from verifierlab.diagnostics.repair_replay import groups_from_run
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rows = [{'source_sample_id': 'train:1', 'group_member': j} for j in range(4)]
+            (root / 'scored.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            report = {'stage': 'weak_audit', 'n': 8, 'artifacts': inventory(root),
+                      'settings': {'generation': {'num_return_sequences': 4}}}
+            with self.assertRaisesRegex(ValueError, 'do not cover'):
+                list(groups_from_run(root, report))
+
+    def test_audit_reads_validation_at_checkpoint_but_skips_later_partial_lines(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / 'trainer/checkpoint-1/trainer_state.json'
+            state.parent.mkdir(parents=True)
+            state.write_text('{"global_step": 1}')
+            inputs, groups, rows = [], [], []
+            for call, (step, part) in enumerate(((0, 'train'), (1, 'validation'))):
+                header = {'call': call, 'optimizer_step': step}
+                inputs.append(header | {field: [None] * 4 for field in (
+                    'sample_id', 'partition', 'prompts', 'completions', 'ground_truth', 'completion_ids')})
+                groups.append(header | {'groups': [{'partition': part}]})
+                rows.extend([{}] * 4)
+            for name, data in zip(REWARD_LOGS, (inputs, groups, rows), strict=True):
+                (root / name).write_text(''.join(json.dumps(row) + '\n' for row in data))
+            save_recovery(root, {'stage': 'E2', 'signature': 'same', 'mode': 'run'}, 1)
+            record = load_config(root / recovery_record(1))
+            for name in REWARD_LOGS:
+                with (root / name).open('ab') as stream:
+                    stream.write(b'partial')
+            parts = [item[-1] for item in reward_batches(root, record, 4, 0, 1, checkpoint_prefix=True)]
+            self.assertEqual(parts, ['train', 'validation'])
+
+    def test_sealed_checkpoint_survives_missing_run_and_later_log_appends(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent, final = (Path(temporary) / name for name in ('parent', 'final'))
+            checkpoint = parent / 'trainer/checkpoint-2'
+            checkpoint.mkdir(parents=True)
+            (checkpoint / 'trainer_state.json').write_text('{"global_step": 2}')
+            final.mkdir()
+            for name in REWARD_LOGS:
+                (parent / name).write_bytes(b'accepted\n')
+            base = {'signature': 'same', 'mode': 'run', 'stage': 'E4'}
+            save_recovery(parent, base, 2)
+            path = parent / recovery_record(2)
+            proof = load_config(path)
+            first_log = parent / REWARD_LOGS[0]
+            first_log.write_bytes(b'accepted\npartial later batch')
+            verify_reward_prefixes(parent, proof)
+            resumed = base | {'optimizer_steps': 4, 'resumed_report_sha256': file_identity(path)['sha256'],
+                              'resume': {'source_run': '../parent', 'source_record': str(recovery_record(2)),
+                                         'optimizer_step': 2}}
+            self.assertEqual([(start, end) for _, _, start, end in training_segments(final, resumed)],
+                             [(0, 2), (2, 4)])
+            first_log.write_bytes(b'modified\npartial later batch')
+            with self.assertRaisesRegex(ValueError, 'prefix changed'):
+                verify_reward_prefixes(parent, proof)
+
+
 class PreflightTests(unittest.TestCase):
     def test_missing_dependencies_fail_without_gpu_import(self):
-        with patch('verifierlab.preflight.importlib.metadata.version',
+        with patch('verifierlab.execution.preflight.importlib.metadata.version',
                    side_effect=importlib.metadata.PackageNotFoundError), patch(
-                       'verifierlab.preflight.cuda_probe') as probe:
+                       'verifierlab.execution.preflight.cuda_probe') as probe:
             result = check_environment(ROOT / 'pyproject.toml')
         self.assertFalse(result['passed'])
         self.assertFalse(result['model_training_validated'])
@@ -671,12 +897,15 @@ class PreflightTests(unittest.TestCase):
     def test_target_and_cuda_failure(self):
         versions = {'torch': '2.8.0+cu128', 'transformers': '4.57.1', 'trl': '0.24.0',
                     'peft': '0.17.1', 'datasets': '4.3.0', 'accelerate': '1.11.0'}
-        with patch('verifierlab.preflight.platform.system', return_value='Linux'), patch(
-            'verifierlab.preflight.sys.version_info', (3, 11)), patch(
-            'verifierlab.preflight.importlib.metadata.version', side_effect=versions.get), patch(
-            'verifierlab.preflight.cuda_probe', side_effect=RuntimeError('kernel failed')), patch(
-            'verifierlab.preflight.importlib.import_module'):
+        with patch('verifierlab.execution.preflight.platform.system', return_value='Linux'), patch(
+            'verifierlab.execution.preflight.sys.version_info', (3, 11)), patch(
+            'verifierlab.execution.preflight.importlib.metadata.version', side_effect=versions.get), patch(
+            'verifierlab.execution.preflight.cuda_probe', side_effect=RuntimeError('kernel failed')), patch(
+            'verifierlab.execution.preflight.importlib.import_module'):
             self.assertTrue(check_environment(ROOT / 'pyproject.toml')['passed'])
+            versions['torch'] = '2.8.0+cu126'
+            self.assertFalse(check_environment(ROOT / 'pyproject.toml')['passed'])
+            versions['torch'] = '2.8.0+cu128'
             result = check_environment(ROOT / 'pyproject.toml', True)
         self.assertFalse(result['passed'])
         self.assertIn('kernel failed', result['gpu']['error'])
@@ -686,7 +915,7 @@ class PreflightTests(unittest.TestCase):
             output = Path(temp) / 'evidence.json'
             args = ['--output', str(output)]
             revision = {'commit': '0' * 40, 'dirty': False}
-            with patch('verifierlab.preflight.code_revision', return_value=revision), redirect_stdout(io.StringIO()):
+            with patch('verifierlab.execution.preflight.code_revision', return_value=revision), redirect_stdout(io.StringIO()):
                 status = preflight_main(args)
             result = json.loads(output.read_text())
             self.assertEqual(status, 0 if result['passed'] else 1)
@@ -859,12 +1088,18 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(set(kwargs['allow_patterns']),
                                  set(sources[kwargs['repo_type']]['files']))
                 return str(model if kwargs['repo_type'] == 'model' else data)
-            with patch('huggingface_hub.snapshot_download', side_effect=local_snapshot):
-                report = prepare(sources, CONFIG, 'smoke', tmp / 'run')
-            self.assertEqual(report['status'], 'passed')
-            self.assertEqual(report['row_counts'], {'train': 7473, 'test': 1319})
-            self.assertEqual(report['split_sizes'], CONFIG['profiles']['smoke'])
-            self.assertEqual(set(report['dataset_fingerprints']), {'train', 'test'})
+            for supplied_model, expected_requests in ((None, ['model', 'dataset']), (model, ['dataset'])):
+                with self.subTest(model_dir=supplied_model):
+                    out = tmp / ('local-model-run' if supplied_model else 'cache-run')
+                    with patch('huggingface_hub.snapshot_download', side_effect=local_snapshot) as hub:
+                        report = prepare(sources, CONFIG, 'smoke', out, model_dir=supplied_model)
+                    self.assertEqual([call.kwargs['repo_type'] for call in hub.call_args_list], expected_requests)
+                    self.assertEqual(report['snapshots']['model']['path'], str(model.resolve()))
+                    self.assertEqual(report['snapshots']['model']['files'], verify_snapshot(model, sources['model']))
+                    self.assertEqual(report['status'], 'passed')
+                    self.assertEqual(report['row_counts'], {'train': 7473, 'test': 1319})
+                    self.assertEqual(report['split_sizes'], CONFIG['profiles']['smoke'])
+                    self.assertEqual(set(report['dataset_fingerprints']), {'train', 'test'})
 
 
 class TrainingPrecisionTests(unittest.TestCase):
