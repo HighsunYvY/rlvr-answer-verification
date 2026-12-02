@@ -1,5 +1,7 @@
 # 可验证奖励强化学习中的答案验证器可靠性研究
 
+作者为冯高阳（Gaoyang FENG，GitHub 账号 [HighsunYvY](https://github.com/HighsunYvY)）。本项目由作者独立完成，详细技术报告暂不开源。
+
 本项目用 GSM8K 和 Qwen2.5-1.5B-Instruct 研究数学题的验证器如何影响 GRPO 训练和候选答案选择。标准答案是 42 时，全文匹配会给「正文写了 42，最后答 7」的回答发正确性奖励。项目跟踪这笔奖励是否进入训练、纠错后模型是否更常答对，以及面对一组已经生成的回答时能否选得更准。
 
 **在训练中优先核对末答，撤回了 334/343 笔可确认的错奖（97.4%）。** 三个种子的冻结测试正确率平均为 50.38%，原宽松规则为 50.46%。E6 进一步固定 E1 对每题给出的四条回答，比较验证器选答案的效果。在 178 道题中同样复查 18 道，优先查标准数值容易在正文出现的题，比随机抽题把全文匹配的四选一正确率提高了 1.97 个百分点。换用 Math-Verify，它在这批候选上已经达到数值正确率上限。[完整结果、评分口径与适用范围](docs/experiment.md#实验结果)
@@ -38,5 +40,13 @@ E6a 在抽题后用 `verifierlab.selection.matched.run` 生成候选，独立判
 | SFT 如何计算损失，GRPO 如何打分、撤奖       | [训练实现](src/verifierlab/learning/training.py) · [奖励函数](src/verifierlab/learning/rewards.py) · [E5 纠错规则](src/verifierlab/learning/repair_policy.py) |
 | E6 怎样配题、生成四条候选，以及分配复查预算 | [匹配题实验](src/verifierlab/selection/matched/) · [冻结题复查](src/verifierlab/selection/budget/)                                                            |
 | 实验如何复现，实际得到了什么结果            | [执行与结果](docs/experiment.md) · [从逐条记录复算 E6](docs/experiment.md#如何复核)                                                                           |
+
+## 推荐引用
+
+如果你的研究使用了本项目的代码、实验设计或已报告的结果，请注明来源并引用所用版本。以下条目对应本仓库在 2026 年 11 月 30 日公开的实验版本。
+
+> 冯高阳（2026）。《可验证奖励强化学习中的答案验证器可靠性研究》［研究软件］。GitHub，提交 `f93ba66`。[固定版本](https://github.com/HighsunYvY/rlvr-answer-verification/tree/f93ba665ab09c389828785334191204ec67ac2b0)
+
+机器可读的引用信息见 [CITATION.cff](CITATION.cff)。如果使用了其他提交，请在引用中标明实际使用的提交。
 
 原创代码和文档使用 MIT 许可证，模型与数据遵循各自的许可证。[开发与归档规范](CONTRIBUTING.md) · [许可证](LICENSE) · [项目 Issues](https://github.com/HighsunYvY/rlvr-answer-verification/issues)
